@@ -262,7 +262,7 @@ Every roadmap PR must satisfy all applicable requirements below:
 
 | ID | Outcome | Status | Depends on | Default rollout | GitHub PR | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| `ACC-01` | Accuracy baseline, reliable success/failure reporting, and explicit/automatic language selection | `Ready` | None | Existing defaults retained | Pending | Pending |
+| `ACC-01` | Accuracy baseline, reliable success/failure reporting, and explicit/automatic language selection | `In progress` | None | Existing defaults retained | Pending | 184 automated tests passed; approved corpus pending |
 | `ACC-02` | Canonical transcriber contract and selectable built-in models in the CLI | `Planned` | `ACC-01` | `tiny` remains default | Pending | Pending |
 | `ACC-03` | Versioned model profiles and GUI parity | `Planned` | `ACC-02` | Existing GUI profile migrates to `tiny`/English | Pending | Pending |
 | `ACC-04` | Durable, reproducible, and deletable generation-run artifacts | `Planned` | `ACC-02`, `ACC-03` | Retention opt-in | Pending | Pending |
@@ -281,7 +281,7 @@ Every roadmap PR must satisfy all applicable requirements below:
 
 ### ACC-01 - Establish Accuracy Baseline, Language Control, and Reliable Outcomes
 
-Status: `Ready`
+Status: `In progress`
 
 Depends on: None
 
@@ -331,10 +331,10 @@ Users can explicitly select a transcription language or choose automatic languag
 #### Completion Record
 
 - GitHub PR: Pending
-- Completed: Pending
-- Test evidence: Pending
-- Benchmark evidence: Pending
-- Notes: Pending
+- Completed: Pending merge
+- Test evidence: `python -m pytest -q -p no:cacheprovider` - 184 passed; deterministic repeated-report, language-routing, non-zero failure, GUI-state, silence, and golden-output cases are covered.
+- Benchmark evidence: The evaluation command is implemented and exercised with deterministic synthetic fixtures. No approved private evaluation corpus is available in the repository, so baseline values remain pending.
+- Notes: Local implementation is ready for PR review. Omitted language remains English, `tiny` remains the model default, and the default SRT golden output is unchanged. Real-media `en`/`auto` smoke runs remain pending on an approved local sample. Per the status rules, keep `ACC-01` In progress and `ACC-02` Planned until this implementation PR merges.
 
 ### ACC-02 - Introduce the Transcriber Contract and Built-In Model Selection
 

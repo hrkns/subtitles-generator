@@ -192,6 +192,8 @@ def test_worker_run_emits_output_and_finished(monkeypatch):
     assert output_lines == ["line one\n", "line two\n"]
     assert finished == [True]
     assert fake_process.stdout.closed is True
+    assert worker.return_code == 0
+    assert worker.failure_message is None
 
 
 def test_worker_run_reports_non_zero_exit_and_finishes(monkeypatch):
@@ -210,6 +212,8 @@ def test_worker_run_reports_non_zero_exit_and_finishes(monkeypatch):
     assert "Script execution failed:" in output_lines[0]
     assert "returned non-zero exit status 1" in output_lines[0]
     assert finished == [True]
+    assert worker.return_code == 1
+    assert worker.failure_message == output_lines[0]
 
 
 def test_worker_run_reports_startup_errors_and_finishes(monkeypatch):
@@ -229,6 +233,8 @@ def test_worker_run_reports_startup_errors_and_finishes(monkeypatch):
 
     assert output_lines == ["Script execution failed: python executable missing"]
     assert finished == [True]
+    assert worker.return_code is None
+    assert worker.failure_message == output_lines[0]
 
 
 def test_worker_stop_terminates_running_process():
@@ -508,6 +514,9 @@ def test_run_script_starts_worker_and_disables_controls(monkeypatch):
     widget.run_script()
 
     assert widget.logTextEdit.lines == ["Running script..."]
+    assert widget.lastGenerationSucceeded is None
+    assert widget.lastGenerationError is None
+    assert widget.generationStatusLabel.text == "Generation status: Running"
     assert widget.btnRunScript.disabled is True
     assert widget.btnSelectFile.disabled is True
     assert widget.btnSelectOutput.disabled is True
@@ -672,6 +681,31 @@ def test_cancel_script_requests_worker_stop_and_waits_for_finished_signal_to_res
     assert widget.btnSelectFile.disabled is False
     assert widget.btnSelectOutput.disabled is False
     assert widget.btnCancelScript.visible is False
+
+
+def test_script_finished_exposes_success_state(monkeypatch):
+    widget, _updates = create_widget(monkeypatch)
+    widget.worker = FakeWorkerForGui([])
+
+    widget.script_finished()
+
+    assert widget.lastGenerationSucceeded is True
+    assert widget.lastGenerationError is None
+    assert widget.generationStatusLabel.text == "Generation status: Completed successfully"
+
+
+def test_script_finished_exposes_failure_state(monkeypatch):
+    widget, _updates = create_widget(monkeypatch)
+    widget.worker = FakeWorkerForGui([])
+    widget.worker.failure_message = "Script execution failed: output failed"
+
+    widget.script_finished()
+
+    assert widget.lastGenerationSucceeded is False
+    assert widget.lastGenerationError == "Script execution failed: output failed"
+    assert widget.generationStatusLabel.text == (
+        "Generation status: Failed. Script execution failed: output failed"
+    )
 
 
 def test_close_event_ignores_when_user_declines_running_process(monkeypatch):
