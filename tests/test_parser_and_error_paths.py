@@ -69,7 +69,7 @@ def test_parse_segments_warns_for_out_of_order_and_overlapping_ranges(caplog):
     assert "Overlapping segments detected" in caplog.text
 
 
-def test_process_directory_logs_errors_when_content_generation_fails(tmp_path, monkeypatch, caplog):
+def test_process_directory_logs_and_propagates_content_generation_failures(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
     (tmp_path / "speech_recognition_result_segment_000000_000001.json").write_text("{}", encoding="utf-8")
 
@@ -80,7 +80,7 @@ def test_process_directory_logs_errors_when_content_generation_fails(tmp_path, m
 
     output_path = tmp_path / "output.srt"
 
-    with caplog.at_level(logging.ERROR):
+    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="boom"):
         generate_output.process_directory(str(output_path))
 
     assert not output_path.exists()

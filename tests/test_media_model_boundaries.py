@@ -846,6 +846,33 @@ def test_process_audio_segments_exports_transcribes_and_writes_json(tmp_path, mo
     assert not Path(temp_audio_2).exists()
 
 
+def test_process_audio_segments_passes_none_to_whisper_for_automatic_language_detection(tmp_path, monkeypatch):
+    monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
+
+    input_audio = FakeInputAudio()
+    transcribe_calls = []
+
+    monkeypatch.setattr(process_input_module.whisper, "load_audio", lambda file_path: file_path)
+
+    def fake_transcribe(model, audio, language=None):
+        transcribe_calls.append((model, audio, language))
+        return {"segments": []}
+
+    monkeypatch.setattr(process_input_module.whisper, "transcribe", fake_transcribe)
+
+    process_input_module.process_audio_segments(
+        input_audio,
+        [(0, 2000)],
+        None,
+        "fake-model",
+        f"{tmp_path}{os.sep}result_{{}}.json",
+    )
+
+    assert transcribe_calls == [
+        ("fake-model", os.path.join(process_input_module.TMP_DIR, "temp_segment_1.wav"), None)
+    ]
+
+
 def test_process_audio_segments_wraps_transcription_failures(tmp_path, monkeypatch):
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
 
