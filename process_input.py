@@ -89,8 +89,9 @@ SPEECHBRAIN_INSTALL_HINT = (
 def resolve_audio_language(language):
     """Resolve a user language selection to the value expected by Whisper.
 
-    ``None`` means automatic detection to Whisper, while an omitted application
-    setting continues to force English for backward compatibility.
+    A ``None`` argument means the language option was omitted and resolves to
+    English for backward compatibility. An explicit ``"auto"`` selection
+    returns ``None``, which tells Whisper to detect the language automatically.
     """
     if language is None:
         return DEFAULT_AUDIO_LANGUAGE
