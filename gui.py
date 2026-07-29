@@ -97,8 +97,12 @@ class Worker(QObject):
         super().__init__()
         self.command = command
         self.process = None
+        self.return_code = None
+        self.failure_message = None
 
     def run(self):
+        self.return_code = None
+        self.failure_message = None
         try:
             # Run the command in a subprocess and emit its output
             self.process = subprocess.Popen(self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
@@ -107,12 +111,13 @@ class Worker(QObject):
                 self.output.emit(stdout_line)
 
             self.process.stdout.close()
-            return_code = self.process.wait()
-            if return_code:
-                raise subprocess.CalledProcessError(return_code, self.command)
+            self.return_code = self.process.wait()
+            if self.return_code:
+                raise subprocess.CalledProcessError(self.return_code, self.command)
         except Exception as e:
             logging.exception("Script execution failed.")
-            self.output.emit(f"Script execution failed: {str(e)}")
+            self.failure_message = f"Script execution failed: {str(e)}"
+            self.output.emit(self.failure_message)
         finally:
             self.finished.emit()
 
@@ -182,6 +187,11 @@ class SubtitlesGeneratorGUI(QWidget):
         self.logTextEdit = QTextEdit()
         layout.addWidget(self.logTextEdit)
 
+        self.generationStatusLabel = QLabel("Generation status: Ready")
+        if hasattr(self.generationStatusLabel, "setWordWrap"):
+            self.generationStatusLabel.setWordWrap(True)
+        layout.addWidget(self.generationStatusLabel)
+
         self.btnRunScript = QPushButton('Generate Subtitles')
         self.btnRunScript.clicked.connect(self.run_script)
         layout.addWidget(self.btnRunScript)
@@ -196,6 +206,8 @@ class SubtitlesGeneratorGUI(QWidget):
         self.outputPath = ""
         self.outputPathIsDefault = False
         self.selectedFile = ""
+        self.lastGenerationSucceeded = None
+        self.lastGenerationError = None
 
         self.appConfig = load_app_config()
         self.lastInputPath = self.appConfig.get("last_input_path", "")
@@ -449,6 +461,9 @@ class SubtitlesGeneratorGUI(QWidget):
             self.persist_preferred_cleaning_mode()
 
         self.logTextEdit.append("Running script...")
+        self.lastGenerationSucceeded = None
+        self.lastGenerationError = None
+        self.generationStatusLabel.setText("Generation status: Running")
 
         # Disable the run button and show the cancel button
         self.set_execution_controls_disabled(True)
@@ -497,6 +512,16 @@ class SubtitlesGeneratorGUI(QWidget):
         self.worker.stop()
 
     def script_finished(self):
+        failure_message = getattr(self.worker, "failure_message", None)
+        if failure_message:
+            self.lastGenerationSucceeded = False
+            self.lastGenerationError = failure_message
+            self.generationStatusLabel.setText(f"Generation status: Failed. {failure_message}")
+        else:
+            self.lastGenerationSucceeded = True
+            self.lastGenerationError = None
+            self.generationStatusLabel.setText("Generation status: Completed successfully")
+
         # Re-enable the run button and hide the cancel button
         self.set_execution_controls_disabled(False)
         self.btnCancelScript.hide()

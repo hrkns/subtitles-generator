@@ -76,12 +76,56 @@ WORKING_AUDIO_FORMAT = "wav"
 WORKING_AUDIO_FILENAME = f"working_input_audio.{WORKING_AUDIO_FORMAT}"
 SUPPORTED_CLEANING_MODES = ("off", "basic", "speechbrain")
 DEFAULT_CLEANING_MODE = "off"
+DEFAULT_AUDIO_LANGUAGE = "en"
+AUTO_AUDIO_LANGUAGE = "auto"
 PREPROCESSED_AUDIO_FILENAME_TEMPLATE = f"working_input_audio_{{}}.{WORKING_AUDIO_FORMAT}"
 SPEECHBRAIN_MODEL_SOURCE = "speechbrain/metricgan-plus-voicebank"
 SPEECHBRAIN_MODEL_CACHE_DIRNAME = "speechbrain_metricgan_plus_voicebank"
 SPEECHBRAIN_INSTALL_HINT = (
     "Install them with install_speechbrain_dependencies.cmd on Windows or install_speechbrain_dependencies.sh on Linux/macOS."
 )
+
+
+def resolve_audio_language(language):
+    """Resolve a user language selection to the value expected by Whisper.
+
+    A ``None`` argument means the language option was omitted and resolves to
+    English for backward compatibility. An explicit ``"auto"`` selection
+    returns ``None``, which tells Whisper to detect the language automatically.
+    """
+    if language is None:
+        return DEFAULT_AUDIO_LANGUAGE
+    if not isinstance(language, str):
+        raise ValueError("Audio language must be a Whisper language code/name or 'auto'.")
+
+    normalized_language = language.strip().lower()
+    if not normalized_language:
+        raise ValueError("Audio language must be a Whisper language code/name or 'auto'.")
+    if normalized_language == AUTO_AUDIO_LANGUAGE:
+        return None
+
+    tokenizer = getattr(whisper, "tokenizer", None)
+    supported_languages = getattr(tokenizer, "LANGUAGES", None)
+    language_aliases = getattr(tokenizer, "TO_LANGUAGE_CODE", None)
+    if isinstance(supported_languages, dict) and supported_languages:
+        if normalized_language in supported_languages:
+            return normalized_language
+        if isinstance(language_aliases, dict):
+            language_code = language_aliases.get(normalized_language)
+            if language_code in supported_languages:
+                return language_code
+        raise ValueError(
+            f"Unsupported audio language '{language}'. Use a Whisper language code/name or 'auto'."
+        )
+
+    # Some lightweight/compatible Whisper implementations do not expose the
+    # tokenizer registry. They can still accept conventional ISO-style codes;
+    # the official runtime takes the stricter registry-backed branch above.
+    if re.fullmatch(r"[a-z]{2,3}", normalized_language):
+        return normalized_language
+    raise ValueError(
+        f"Unsupported audio language '{language}'. Use a two- or three-letter language code or 'auto'."
+    )
 
 def validate_audio_file(file_path):
     if not os.path.exists(file_path):
@@ -556,10 +600,15 @@ def process_input(args):
     cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
     segments = args.segments
     input_path = args.input
-    audio_language = args.language or 'en'
 
     if not input_path:
         raise ValueError("Input file path is required.")
+
+    audio_language = resolve_audio_language(args.language)
+    if audio_language is None:
+        logging.info("Using automatic audio language detection.")
+    else:
+        logging.info(f"Using transcription language '{audio_language}'.")
 
     # checkpoints and segments are mutually exclusive
     if checkpoints and segments:

@@ -53,6 +53,7 @@ The GUI now includes:
 - a checkbox to save the selected mode as the default for future runs
 - a status message that explains the selected mode and warns when `speechbrain` is unavailable
 - a pre-launch validation step for `speechbrain` that checks the real enhancer can be prepared before the generation subprocess starts
+- an explicit generation status that distinguishes running, successful, and failed subprocesses
 
 ![Alt text](assets/img/gui.png)
 
@@ -77,7 +78,7 @@ The application can also be initiated with specific parameters detailed below:
 
 - `-m` or `--merge`: Merge the output of the process into an existing SRT file either indicated with the output input flag or implicitly inferred from the input path.
 
-- `-l` or `--language`: The language of the audio content. This information will be used for speech recognition purposes. Supported languages and how the Whisper AI models perform for each one can be found [here](https://github.com/openai/whisper#available-models-and-languages). If no value provided, then the default one will be `en` (English).
+- `-l` or `--language`: The language of the audio content. Use a Whisper language code or name, or use `auto` to ask Whisper to detect the language. Supported languages and how the Whisper AI models perform for each one can be found [here](https://github.com/openai/whisper#available-models-and-languages). Omitting this option continues to default to `en` (English) for backward compatibility.
 
 - `--cleaning-mode`: Optional preprocessing mode to apply once to the normalized working audio before segmentation and transcription. Supported values are `off`, `basic`, and `speechbrain`.
   - `off` keeps the normalized working WAV unchanged.
@@ -132,6 +133,12 @@ python main.py -i /path/to/audio.mp3 -s 5m
 python main.py -i /path/to/audio.mp3 -l en
 ```
 
+To opt into automatic language detection instead:
+
+```
+python main.py -i /path/to/audio.mp3 --language auto
+```
+
 8. Using the lightweight cleaning pipeline:
 
 ```
@@ -181,6 +188,40 @@ python -m pytest --cov=. --cov-report=term-missing:skip-covered --cov-report=htm
 To make this workflow an actual branch gate, configure the GitHub repository branch protection rules to require the `Pytest` check before merge.
 
 The current suite focuses on deterministic helper logic and output-path/time handling without requiring Whisper, MoviePy, `python-magic`, or real media assets.
+
+## Accuracy Evaluation
+
+Use the deterministic evaluator to compare generated subtitles with reviewed references without copying media or transcripts into this repository:
+
+```
+python evaluate_accuracy.py /path/to/manifest.json --format json --output /path/to/report.json
+```
+
+The version 1 manifest is JSON. Generated and reference SRT paths are resolved relative to the manifest; absolute paths are also supported. The `media` value is retained as source provenance but is not opened by the evaluator. It is copied verbatim into reports, so use a non-sensitive opaque identifier when reports may be shared. Set `group_id` to the complete source recording and keep that group intact in any future train, validation, or evaluation split.
+
+```json
+{
+  "schema_version": 1,
+  "name": "private-review-corpus",
+  "entries": [
+    {
+      "id": "recording-001-full",
+      "group_id": "recording-001",
+      "media": "opaque-source:recording-001",
+      "generated_srt": "generated/recording-001.srt",
+      "reference_srt": "references/recording-001.srt",
+      "language": "en",
+      "reference_kind": "verbatim",
+      "manual_edit_minutes": 8.5,
+      "media_duration_seconds": 1800
+    }
+  ]
+}
+```
+
+Use `reference_kind: "verbatim"` only when the reviewed SRT is a faithful transcript; use `"display"` for editorial or display-oriented subtitles. Text edit distance and subtitle timing/segmentation metrics apply to both kinds, while WER and CER are reported only for `verbatim`. The two correction-effort fields are optional, but must be provided together when used.
+
+The JSON report is stable for unchanged inputs and manifest contents. Invalid manifests, malformed SRT files, or unwritable report paths produce a non-zero command exit. Private corpora can remain anywhere outside the repository; no evaluation media or transcript is included by default.
 
 ## Supported Input Formats
 

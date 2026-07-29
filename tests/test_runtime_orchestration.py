@@ -63,6 +63,21 @@ def test_execution_args_parses_version_flag(monkeypatch):
     assert args.input is None
 
 
+def test_execution_args_accepts_automatic_language_detection(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["main.py", "--input", "input.mp3", "--language", "AUTO"])
+
+    args = execution_args()
+
+    assert args.language == "auto"
+
+
+def test_execution_args_rejects_empty_language(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["main.py", "--input", "input.mp3", "--language", "   "])
+
+    with pytest.raises(SystemExit):
+        execution_args()
+
+
 def test_execution_args_rejects_invalid_cleaning_mode(monkeypatch):
     monkeypatch.setattr("sys.argv", ["main.py", "--input", "input.mp3", "--cleaning-mode", "invalid"])
 
@@ -176,6 +191,83 @@ def test_process_input_uses_video_extraction_and_default_full_range(tmp_path, mo
         "fake-model",
         os.path.join(process_input_module.TMP_DIR, "speech_recognition_result_segment_{}.json"),
     )
+
+
+def test_process_input_passes_explicit_auto_as_automatic_detection(tmp_path, monkeypatch, caplog):
+    tmp_dir = tmp_path / "tmp"
+    monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_dir}{os.sep}")
+
+    calls = {}
+    fake_audio = FakeAudio(42000)
+
+    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+        calls["prepare_transcription_audio"] = (input_path, cleaning_mode, already_resolved)
+        return (os.path.join(process_input_module.TMP_DIR, process_input_module.WORKING_AUDIO_FILENAME), fake_audio)
+
+    def fake_process_audio_segments(input_audio, segments_to_process, audio_language, speech_to_text_model, output_json_template):
+        calls["process_audio_segments"] = (
+            input_audio,
+            segments_to_process,
+            audio_language,
+            speech_to_text_model,
+            output_json_template,
+        )
+
+    monkeypatch.setattr(process_input_module, "prepare_transcription_audio", fake_prepare_transcription_audio)
+    monkeypatch.setattr(process_input_module.whisper, "load_model", lambda model_name: "fake-model")
+    monkeypatch.setattr(process_input_module, "process_audio_segments", fake_process_audio_segments)
+
+    args = SimpleNamespace(input="input.mp3", checkpoints=None, segments=None, language="auto")
+
+    with caplog.at_level(logging.INFO):
+        process_input_module.process_input(args)
+
+    assert calls["prepare_transcription_audio"] == ("input.mp3", "off", True)
+    assert calls["process_audio_segments"] == (
+        fake_audio,
+        [(0, 42000)],
+        None,
+        "fake-model",
+        os.path.join(process_input_module.TMP_DIR, "speech_recognition_result_segment_{}.json"),
+    )
+    assert "Using automatic audio language detection." in caplog.text
+
+
+def test_process_input_rejects_unsupported_language_before_preprocessing(monkeypatch):
+    tokenizer = SimpleNamespace(
+        LANGUAGES={"en": "english", "es": "spanish"},
+        TO_LANGUAGE_CODE={"english": "en", "spanish": "es"},
+    )
+    monkeypatch.setattr(process_input_module.whisper, "tokenizer", tokenizer, raising=False)
+    monkeypatch.setattr(
+        process_input_module,
+        "prepare_transcription_audio",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("preprocessing should not start for an unsupported language")
+        ),
+    )
+    monkeypatch.setattr(
+        process_input_module.whisper,
+        "load_model",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("model loading should not start for an unsupported language")
+        ),
+    )
+
+    args = SimpleNamespace(input="input.mp3", checkpoints=None, segments=None, language="klingon")
+
+    with pytest.raises(ValueError, match="Unsupported audio language 'klingon'"):
+        process_input_module.process_input(args)
+
+
+def test_resolve_audio_language_accepts_whisper_language_names(monkeypatch):
+    tokenizer = SimpleNamespace(
+        LANGUAGES={"en": "english", "es": "spanish"},
+        TO_LANGUAGE_CODE={"english": "en", "spanish": "es"},
+    )
+    monkeypatch.setattr(process_input_module.whisper, "tokenizer", tokenizer, raising=False)
+
+    assert process_input_module.resolve_audio_language(" Spanish ") == "es"
 
 
 def test_process_input_uses_saved_cleaning_mode_when_no_explicit_selection(tmp_path, monkeypatch):

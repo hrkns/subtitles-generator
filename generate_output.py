@@ -197,12 +197,12 @@ def process_directory(output_path, merge_subtitles=False):
                 existing_srt_content = file.read()
             srt_content = merge_srt_content(existing_srt_content, srt_content)
 
-        srt_output_file = open(output_path, 'w', encoding='utf-8')
         logging.info(f"Writing to output file: {output_path}")
-        srt_output_file.write(srt_content.strip())
-        srt_output_file.close()
+        with open(output_path, 'w', encoding='utf-8') as srt_output_file:
+            srt_output_file.write(srt_content.strip())
     except Exception as e:
         logging.error(f"An error occurred while processing speech recognition JSON files: {str(e)}", exc_info=True)
+        raise
 
     logging.info("All files have been processed.")
 
