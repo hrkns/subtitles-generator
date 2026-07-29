@@ -11,7 +11,10 @@ def read_project_file(relative_path):
 def test_base_requirements_cover_default_runtime_and_lightweight_cleaning():
     requirements = read_project_file("requirements.txt")
 
-    assert "whisper-timestamped" in requirements
+    assert "whisper-timestamped==1.15.9" in requirements
+    assert "openai-whisper==20250625" in requirements
+    assert "\nwhisper-timestamped\n" not in f"\n{requirements}"
+    assert "\nopenai-whisper\n" not in f"\n{requirements}"
     assert "pydub" in requirements
     assert 'python-magic; platform_system != "Windows"' in requirements
     assert 'python-magic-bin; platform_system == "Windows"' in requirements

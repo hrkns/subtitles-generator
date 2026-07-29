@@ -1,12 +1,21 @@
-import json
 import logging
-import os
 
 import pytest
 
 import generate_output
 import process_input as process_input_module
 from generate_output import Subtitle
+from transcription import ModelSpec, TranscriptionRun, TranscriptionSegment
+
+
+def _run(*segments):
+    return TranscriptionRun(
+        run_id="test-run",
+        source_media_id="test-media",
+        model_spec=ModelSpec(),
+        segments=tuple(segments),
+        language="en",
+    )
 
 
 def test_subtitle_round_trip_preserves_multiline_text():
@@ -31,24 +40,29 @@ def test_subtitle_parse_time_range_rejects_invalid_ranges():
         Subtitle.parse_time_range("not-a-time-range")
 
 
-def test_create_srt_content_keeps_original_times_when_filename_has_no_offset(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
-    input_file = tmp_path / "custom_name.json"
-    input_file.write_text(
-        json.dumps({"segments": [{"start": 1.0, "end": 2.5, "text": "No offset"}]}),
-        encoding="utf-8",
+def test_create_srt_content_uses_canonical_absolute_milliseconds():
+    transcription_run = _run(
+        TranscriptionSegment(
+            id="segment-0",
+            start_ms=1000,
+            end_ms=2500,
+            text="Canonical timing",
+        )
     )
 
-    with caplog.at_level(logging.INFO):
-        srt_content = generate_output.create_srt_content([input_file.name])
+    srt_content = generate_output.create_srt_content(transcription_run)
 
     subtitles = generate_output.parse_srt(srt_content)
 
     assert len(subtitles) == 1
-    assert subtitles[0].text == "No offset"
+    assert subtitles[0].text == "Canonical timing"
     assert Subtitle.time_to_str(subtitles[0].start) == "00:00:01,000"
     assert Subtitle.time_to_str(subtitles[0].end) == "00:00:02,500"
-    assert "does not match the expected format" in caplog.text
+
+
+def test_create_srt_content_rejects_noncanonical_provider_data():
+    with pytest.raises(TypeError, match="canonical TranscriptionRun"):
+        generate_output.create_srt_content({"segments": []})
 
 
 def test_validate_and_order_checkpoints_warns_when_sorting(caplog):
@@ -69,11 +83,12 @@ def test_parse_segments_warns_for_out_of_order_and_overlapping_ranges(caplog):
     assert "Overlapping segments detected" in caplog.text
 
 
-def test_process_directory_logs_and_propagates_content_generation_failures(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
-    (tmp_path / "speech_recognition_result_segment_000000_000001.json").write_text("{}", encoding="utf-8")
+def test_process_directory_logs_and_propagates_content_generation_failures(
+    tmp_path, monkeypatch, caplog
+):
+    transcription_run = _run()
 
-    def fake_create_srt_content(_json_files):
+    def fake_create_srt_content(_transcription_run):
         raise RuntimeError("boom")
 
     monkeypatch.setattr(generate_output, "create_srt_content", fake_create_srt_content)
@@ -81,7 +96,7 @@ def test_process_directory_logs_and_propagates_content_generation_failures(tmp_p
     output_path = tmp_path / "output.srt"
 
     with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="boom"):
-        generate_output.process_directory(str(output_path))
+        generate_output.process_directory(str(output_path), transcription_run)
 
     assert not output_path.exists()
-    assert "An error occurred while processing speech recognition JSON files: boom" in caplog.text
+    assert "An error occurred while processing the canonical transcription run: boom" in caplog.text

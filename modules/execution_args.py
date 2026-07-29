@@ -1,10 +1,20 @@
 import argparse
 
 
+SUPPORTED_DEVICE_OPTIONS = ('auto', 'cpu', 'cuda', 'mps')
+
+
 def language_argument(value):
   normalized_value = value.strip().lower()
   if not normalized_value:
     raise argparse.ArgumentTypeError("Language must be a Whisper language code/name or 'auto'.")
+  return normalized_value
+
+
+def model_argument(value):
+  normalized_value = value.strip().lower()
+  if not normalized_value:
+    raise argparse.ArgumentTypeError("Model must be a built-in Whisper model name.")
   return normalized_value
 
 
@@ -20,6 +30,18 @@ def execution_args():
     type=language_argument,
     metavar='LANGUAGE',
     help="Language of the audio as a Whisper code/name, or 'auto' to detect it automatically (default: en).",
+  )
+  parser.add_argument(
+    '--model',
+    type=model_argument,
+    metavar='MODEL',
+    help="Built-in Whisper model name to use for transcription (default: tiny).",
+  )
+  parser.add_argument(
+    '--device',
+    type=str.lower,
+    choices=SUPPORTED_DEVICE_OPTIONS,
+    help="Inference device: auto, cpu, cuda, or mps (default: auto).",
   )
   parser.add_argument('--cleaning-mode', type=str, choices=['off', 'basic', 'speechbrain'], help="Optional audio cleaning mode to apply before transcription.")
   parser.add_argument('--save-cleaning-mode', action='store_true', help="Persist the provided --cleaning-mode value as the new default for future runs.")

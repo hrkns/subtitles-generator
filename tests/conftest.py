@@ -44,7 +44,8 @@ def _install_stub_modules():
     if "whisper_timestamped" not in sys.modules:
         whisper_module = types.ModuleType("whisper_timestamped")
         whisper_module.load_audio = lambda file_path: file_path
-        whisper_module.load_model = lambda model_name: {"name": model_name}
+        whisper_module.available_models = lambda: ["tiny", "tiny.en", "base", "small", "medium", "large-v3", "turbo"]
+        whisper_module.load_model = lambda model_name, **kwargs: {"name": model_name, **kwargs}
         whisper_module.transcribe = lambda model, audio, language=None: {"segments": []}
         sys.modules["whisper_timestamped"] = whisper_module
 

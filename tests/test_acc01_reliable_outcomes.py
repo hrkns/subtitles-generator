@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import runpy
@@ -11,6 +10,26 @@ import main
 import config
 import modules
 import process_input as process_input_module
+from transcription import ModelSpec, TranscriptionRun, TranscriptionSegment
+
+
+def _run(*segments):
+    return TranscriptionRun(
+        run_id="acc01-regression-run",
+        source_media_id="acc01-regression-media",
+        model_spec=ModelSpec(),
+        language="en",
+        segments=tuple(segments),
+    )
+
+
+def _segment(segment_id, start_ms, end_ms, text):
+    return TranscriptionSegment(
+        id=segment_id,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        text=text,
+    )
 
 
 class FakeChronometer:
@@ -35,6 +54,7 @@ def test_main_returns_non_zero_and_cleans_up_after_pipeline_failure(
     tmp_dir.mkdir()
     calls = []
     args = SimpleNamespace(version=False)
+    transcription_run = _run()
 
     monkeypatch.setattr(main, "TMP_DIR", f"{tmp_dir}{os.sep}")
     monkeypatch.setattr(main, "Chronometer", lambda: FakeChronometer(calls))
@@ -43,9 +63,10 @@ def test_main_returns_non_zero_and_cleans_up_after_pipeline_failure(
         calls.append(("process_input", received_args))
         if failure_stage == "transcription":
             raise RuntimeError("transcription failed")
+        return transcription_run
 
-    def fake_generate_output(received_args):
-        calls.append(("generate_output", received_args))
+    def fake_generate_output(received_args, received_run):
+        calls.append(("generate_output", received_args, received_run))
         if failure_stage == "output":
             raise RuntimeError("output failed")
 
@@ -59,7 +80,7 @@ def test_main_returns_non_zero_and_cleans_up_after_pipeline_failure(
     assert not tmp_dir.exists()
     expected_pipeline_calls = [("process_input", args)]
     if failure_stage == "output":
-        expected_pipeline_calls.append(("generate_output", args))
+        expected_pipeline_calls.append(("generate_output", args, transcription_run))
     assert calls == ["start", *expected_pipeline_calls, "stop", "print_duration"]
     assert f"An error occurred while running process: {failure_stage} failed" in caplog.text
 
@@ -91,45 +112,35 @@ def test_main_entry_point_exits_non_zero_after_transcription_failure(tmp_path, m
 
 
 def test_process_directory_propagates_generation_failures(tmp_path, monkeypatch, caplog):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
+    transcription_run = _run()
     monkeypatch.setattr(
         generate_output,
         "create_srt_content",
-        lambda _json_files: (_ for _ in ()).throw(RuntimeError("invalid transcription JSON")),
+        lambda _transcription_run: (_ for _ in ()).throw(
+            RuntimeError("invalid canonical transcription")
+        ),
     )
 
     output_path = tmp_path / "output.srt"
-    with caplog.at_level(logging.ERROR), pytest.raises(RuntimeError, match="invalid transcription JSON"):
-        generate_output.process_directory(str(output_path))
+    with caplog.at_level(logging.ERROR), pytest.raises(
+        RuntimeError, match="invalid canonical transcription"
+    ):
+        generate_output.process_directory(str(output_path), transcription_run)
 
     assert not output_path.exists()
-    assert "An error occurred while processing speech recognition JSON files" in caplog.text
+    assert "An error occurred while processing the canonical transcription run" in caplog.text
 
 
-def test_default_srt_generation_matches_acc01_golden_output(tmp_path, monkeypatch):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
-    first_file = "speech_recognition_result_segment_000000_000004.json"
-    second_file = "speech_recognition_result_segment_000010_000012.json"
-
-    (tmp_path / first_file).write_text(
-        json.dumps(
-            {
-                "segments": [
-                    {"start": 0.125, "end": 0.9, "text": " Hello"},
-                    {"start": 0.9, "end": 1.5, "text": " Hello"},
-                    {"start": 2.0, "end": 3.25, "text": " world."},
-                ]
-            }
-        ),
-        encoding="utf-8",
-    )
-    (tmp_path / second_file).write_text(
-        json.dumps({"segments": [{"start": 0.0, "end": 1.75, "text": " Again, café"}]}),
-        encoding="utf-8",
+def test_default_srt_generation_matches_acc01_golden_output(tmp_path):
+    transcription_run = _run(
+        _segment("first-0", 125, 900, " Hello"),
+        _segment("first-1", 900, 1500, " Hello"),
+        _segment("first-2", 2000, 3250, " world."),
+        _segment("second-0", 10000, 11750, " Again, café"),
     )
 
     output_path = tmp_path / "golden-output.srt"
-    generate_output.process_directory(str(output_path))
+    generate_output.process_directory(str(output_path), transcription_run)
     generated = output_path.read_text(encoding="utf-8")
 
     assert generated == (
@@ -145,15 +156,10 @@ def test_default_srt_generation_matches_acc01_golden_output(tmp_path, monkeypatc
     )
 
 
-def test_default_srt_generation_writes_empty_file_for_valid_silence(tmp_path, monkeypatch):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
-    (tmp_path / "speech_recognition_result_segment_000000_000002.json").write_text(
-        json.dumps({"segments": []}),
-        encoding="utf-8",
-    )
+def test_default_srt_generation_writes_empty_file_for_valid_silence(tmp_path):
     output_path = tmp_path / "silent-output.srt"
 
-    generate_output.process_directory(str(output_path))
+    generate_output.process_directory(str(output_path), _run())
 
     assert output_path.exists()
     assert output_path.read_text(encoding="utf-8") == ""
