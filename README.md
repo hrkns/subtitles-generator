@@ -9,7 +9,7 @@ Subtitles Generator is a versatile tool designed to generate subtitles (SRT file
 - Customizable checkpoints for subtitle segments.
 - Ability to specify specific audio segments for processing.
 - Language specification for the audio content.
-- Selectable built-in Whisper models and explicit CPU, CUDA, or MPS device control in the CLI.
+- Versioned transcription profiles with language, built-in Whisper model, and device controls in both the CLI and GUI.
 - Control over the output file path and naming.
 - Graphical User Interface (GUI) for simplified operation.
 
@@ -45,11 +45,16 @@ For a more user-friendly experience, especially for those not comfortable with c
 python gui.py
 ```
 
-In the GUI, you can easily set the input file and the output path. Once all parameters are set, simply click the 'Generate' button to start the subtitle creation process. All the other arguments used in the CLI option will be translated into proper GUI controls in the future.
+In the GUI, you can set the input and output paths, select a transcription profile, and override its language, built-in model, device, or cleaning mode for one run. Click `Generate Subtitles` to validate the selected transcription settings without blocking the window and then start subtitle creation.
 
 The GUI now includes:
 
 - a cleaning-mode selector with `off`, `basic`, and `speechbrain`
+- `Preferred` and `Compatibility` transcription-profile choices
+- editable language and built-in model controls plus `auto`, `cpu`, `cuda`, and `mps` device choices
+- qualitative model-resource and cache guidance before generation
+- a non-blocking readiness check that validates the installed provider, model name, language, and device without loading or downloading model weights
+- a checkbox to save the visible language/model/device values as the preferred profile after validation
 - an auto-apply checkbox that controls whether the preferred cleaning mode is preselected on startup
 - a checkbox to save the selected mode as the default for future runs
 - a status message that explains the selected mode and warns when `speechbrain` is unavailable
@@ -79,11 +84,11 @@ The application can also be initiated with specific parameters detailed below:
 
 - `-m` or `--merge`: Merge the output of the process into an existing SRT file either indicated with the output input flag or implicitly inferred from the input path.
 
-- `-l` or `--language`: The language of the audio content. Use a Whisper language code or name, or use `auto` to ask Whisper to detect the language. Supported languages and how the Whisper AI models perform for each one can be found [here](https://github.com/openai/whisper#available-models-and-languages). Omitting this option continues to default to `en` (English) for backward compatibility.
+- `-l` or `--language`: The language of the audio content. Use a Whisper language code or name, or use `auto` to ask Whisper to detect the language. Supported languages and how the Whisper AI models perform for each one can be found [here](https://github.com/openai/whisper#available-models-and-languages). An explicit value overrides the saved preferred profile for that run.
 
-- `--model`: A built-in model name reported by the installed Whisper provider, such as `tiny`, `base`, `small`, `medium`, or a supported English/turbo variant. Names are validated dynamically before media preprocessing. Omitting the option keeps `tiny` as the default; paths and Hugging Face identifiers are intentionally rejected at this stage.
+- `--model`: A built-in model name reported by the installed Whisper provider, such as `tiny`, `base`, `small`, `medium`, or a supported English/turbo variant. Names are validated dynamically before media preprocessing. An explicit value overrides the saved preferred profile; paths and Hugging Face identifiers are intentionally rejected at this stage.
 
-- `--device`: The inference device: `auto`, `cpu`, `cuda`, or `mps`. Omitting the option is equivalent to `auto`, preserving Whisper's provider-selected CUDA-when-available, otherwise CPU behavior. Explicit `cuda` or `mps` requests are capability-checked before preprocessing and fail without falling back when unavailable.
+- `--device`: The inference device: `auto`, `cpu`, `cuda`, or `mps`. An explicit value overrides the saved preferred profile. Explicit `cuda` or `mps` requests are capability-checked before preprocessing and fail without falling back when unavailable.
 
 - `--cleaning-mode`: Optional preprocessing mode to apply once to the normalized working audio before segmentation and transcription. Supported values are `off`, `basic`, and `speechbrain`.
   - `off` keeps the normalized working WAV unchanged.
@@ -174,11 +179,35 @@ python main.py -i /path/to/audio.mp3 --cleaning-mode basic --save-cleaning-mode
 python main.py -i /path/to/audio.mp3 --cleaning-mode off
 ```
 
+## Transcription Profiles and Readiness
+
+Application configuration now uses schema version 1. Existing unversioned `.app-config.json` files are migrated in memory without changing their declared path or cleaning settings, and receive a preferred transcription profile equivalent to the compatibility profile. Malformed files and unsupported future schema/profile versions are reported and are not overwritten by preference saves.
+
+```json
+{
+  "profile_version": 1,
+  "model": "tiny",
+  "device": "auto",
+  "language": "en",
+  "option_groups": {}
+}
+```
+
+Effective transcription settings are resolved field by field in this order:
+
+1. explicit CLI flags or the visible GUI values for the current run
+2. the saved preferred transcription profile
+3. the built-in compatibility profile (`tiny`, `auto`, and English)
+
+Unsaved GUI edits affect only the current generation. Selecting `Compatibility` immediately restores the previous `tiny`/English behavior; selecting `Preferred` reloads the saved values. The save-profile checkbox persists all visible transcription fields only after readiness validation succeeds.
+
+GUI readiness runs on a worker thread, with the Whisper provider probe isolated in a non-Qt child process for runtime compatibility. It never calls model loading or transcription. The probe checks dynamic built-in model availability, language validity, and explicit device support, then reports whether the provider's expected model file is already cached. If weights are not cached, the explicit `Generate Subtitles` action may allow Whisper to download them when generation actually begins; merely opening the GUI, changing a selector, or running readiness does not download a model. Cancellation and window close terminate an active readiness probe before generation can launch.
+
 ## Testing
 
 The repository now includes a `pytest`-based regression suite for stable helper and output-related behavior, with terminal coverage reporting enabled by default.
 
-The current regression net covers the supported MP3, WAV, and video input paths, the `off`, `basic`, and `speechbrain` cleaning flows, saved preference reuse, and explicit one-run overrides.
+The current regression net covers the supported MP3, WAV, and video input paths, profile migration and precedence, CLI/GUI setting equivalence, non-blocking readiness and cancellation, the `off`, `basic`, and `speechbrain` cleaning flows, saved preference reuse, and explicit one-run overrides.
 
 The same test suite is also configured to run in GitHub Actions on push and pull request through [.github/workflows/tests.yml](.github/workflows/tests.yml).
 

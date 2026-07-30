@@ -1,7 +1,6 @@
 import argparse
 
-
-SUPPORTED_DEVICE_OPTIONS = ('auto', 'cpu', 'cuda', 'mps')
+from transcription import SUPPORTED_DEVICE_OPTIONS
 
 
 def language_argument(value):
@@ -18,6 +17,13 @@ def model_argument(value):
   return normalized_value
 
 
+def device_argument(value):
+  normalized_value = value.strip().lower()
+  if not normalized_value:
+    raise argparse.ArgumentTypeError("Device must be auto, cpu, cuda, or mps.")
+  return normalized_value
+
+
 def execution_args():
   parser = argparse.ArgumentParser(description="Tool for automatic generation of subtitles provided an audio/video input.")
   parser.add_argument('-v', '--version', action='store_true', help="Prints the version of the tool and exits.")
@@ -29,19 +35,19 @@ def execution_args():
     '--language',
     type=language_argument,
     metavar='LANGUAGE',
-    help="Language of the audio as a Whisper code/name, or 'auto' to detect it automatically (default: en).",
+    help="Language of the audio as a Whisper code/name, or 'auto' to detect it automatically. Overrides the saved profile for this run (compatibility default: en).",
   )
   parser.add_argument(
     '--model',
     type=model_argument,
     metavar='MODEL',
-    help="Built-in Whisper model name to use for transcription (default: tiny).",
+    help="Built-in Whisper model name to use for this run. Overrides the saved profile (compatibility default: tiny).",
   )
   parser.add_argument(
     '--device',
-    type=str.lower,
+    type=device_argument,
     choices=SUPPORTED_DEVICE_OPTIONS,
-    help="Inference device: auto, cpu, cuda, or mps (default: auto).",
+    help="Inference device for this run: auto, cpu, cuda, or mps. Overrides the saved profile (compatibility default: auto).",
   )
   parser.add_argument('--cleaning-mode', type=str, choices=['off', 'basic', 'speechbrain'], help="Optional audio cleaning mode to apply before transcription.")
   parser.add_argument('--save-cleaning-mode', action='store_true', help="Persist the provided --cleaning-mode value as the new default for future runs.")

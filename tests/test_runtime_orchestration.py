@@ -12,6 +12,7 @@ import process_input as process_input_module
 from execution_args import execution_args
 from modules import (
     ModelSpec,
+    TranscriptionProfile,
     TranscriptionConfigurationError,
     TranscriptionRun,
     TranscriptionSegment,
@@ -37,6 +38,53 @@ def make_transcription_run(model_spec=None, language="en", segments=()):
         decoding_settings={},
         segments=segments,
     )
+
+
+def install_successful_profile_pipeline(tmp_path, monkeypatch, *, detected_language="en"):
+    """Install media-boundary fakes and return their recorded effective settings."""
+
+    tmp_dir = tmp_path / "tmp"
+    monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_dir}{os.sep}")
+    fake_audio = FakeAudio(12000)
+    calls = {}
+
+    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+        calls["prepare_transcription_audio"] = (
+            input_path,
+            cleaning_mode,
+            already_resolved,
+        )
+        return (
+            os.path.join(
+                process_input_module.TMP_DIR,
+                process_input_module.WORKING_AUDIO_FILENAME,
+            ),
+            fake_audio,
+        )
+
+    def fake_process_audio_segments(input_audio, segments, language, transcriber):
+        calls["process_audio_segments"] = (
+            input_audio,
+            segments,
+            language,
+            transcriber,
+        )
+        return make_transcription_run(
+            model_spec=transcriber.model_spec,
+            language=detected_language if language is None else language,
+        )
+
+    monkeypatch.setattr(
+        process_input_module,
+        "prepare_transcription_audio",
+        fake_prepare_transcription_audio,
+    )
+    monkeypatch.setattr(
+        process_input_module,
+        "process_audio_segments",
+        fake_process_audio_segments,
+    )
+    return calls
 
 
 @pytest.fixture(autouse=True)
@@ -129,6 +177,17 @@ def test_execution_args_normalizes_builtin_model_name(monkeypatch):
     args = execution_args()
 
     assert args.model == "small.en"
+
+
+def test_execution_args_normalizes_device_whitespace_and_case(monkeypatch):
+    monkeypatch.setattr(
+        "sys.argv",
+        ["main.py", "--input", "input.mp3", "--device", " CPU "],
+    )
+
+    args = execution_args()
+
+    assert args.device == "cpu"
 
 
 def test_execution_args_rejects_empty_model(monkeypatch):
@@ -439,6 +498,206 @@ def test_process_input_passes_selected_model_and_device_to_transcriber(
     )
     assert transcription_run.model_spec == ModelSpec(name="small", device="cpu")
     assert transcription_run.decoding_settings == {"requested_language": "es"}
+
+
+def test_process_input_uses_saved_preferred_profile_when_cli_fields_are_omitted(
+    tmp_path,
+    monkeypatch,
+):
+    saved_profile = TranscriptionProfile(
+        model="small",
+        device="cpu",
+        language="es",
+        option_groups={"decoding": {"future_setting": True}},
+    )
+    monkeypatch.setattr(
+        process_input_module,
+        "load_app_config",
+        lambda: {"preferred_transcription_profile": saved_profile.to_dict()},
+    )
+    calls = install_successful_profile_pipeline(tmp_path, monkeypatch)
+
+    transcription_run = process_input_module.process_input(
+        SimpleNamespace(
+            input="input.mp3",
+            checkpoints=None,
+            segments=None,
+            language=None,
+            model=None,
+            device=None,
+            cleaning_mode="off",
+        )
+    )
+
+    assert calls["process_audio_segments"][2] == "es"
+    assert calls["process_audio_segments"][3].model_spec == ModelSpec(
+        name="small",
+        device="cpu",
+    )
+    assert transcription_run.model_spec == ModelSpec(name="small", device="cpu")
+    assert transcription_run.language == "es"
+    assert transcription_run.decoding_settings == {"requested_language": "es"}
+
+
+def test_explicit_cli_fields_override_saved_profile_independently_and_preserve_auto(
+    tmp_path,
+    monkeypatch,
+):
+    saved_profile = TranscriptionProfile(
+        model="small",
+        device="cpu",
+        language="es",
+    )
+    monkeypatch.setattr(
+        process_input_module,
+        "load_app_config",
+        lambda: {"preferred_transcription_profile": saved_profile.to_dict()},
+    )
+    calls = install_successful_profile_pipeline(
+        tmp_path,
+        monkeypatch,
+        detected_language="fr",
+    )
+
+    transcription_run = process_input_module.process_input(
+        SimpleNamespace(
+            input="input.mp3",
+            checkpoints=None,
+            segments=None,
+            language="auto",
+            model="base",
+            device=None,
+            cleaning_mode="off",
+        )
+    )
+
+    assert calls["process_audio_segments"][2] is None
+    assert calls["process_audio_segments"][3].model_spec == ModelSpec(
+        name="base",
+        device="cpu",
+    )
+    assert transcription_run.model_spec == ModelSpec(name="base", device="cpu")
+    assert transcription_run.language == "fr"
+    assert transcription_run.decoding_settings == {"requested_language": "auto"}
+
+
+def test_missing_saved_profile_retains_compatibility_defaults(
+    tmp_path,
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        process_input_module,
+        "load_app_config",
+        lambda: {},
+    )
+    calls = install_successful_profile_pipeline(tmp_path, monkeypatch)
+
+    transcription_run = process_input_module.process_input(
+        SimpleNamespace(
+            input="input.mp3",
+            checkpoints=None,
+            segments=None,
+            language=None,
+            model=None,
+            device=None,
+            cleaning_mode="off",
+        )
+    )
+
+    assert calls["process_audio_segments"][2] == "en"
+    assert calls["process_audio_segments"][3].model_spec == ModelSpec(
+        name="tiny",
+        device="auto",
+    )
+    assert transcription_run.model_spec == ModelSpec(name="tiny", device="auto")
+    assert transcription_run.decoding_settings == {"requested_language": "en"}
+
+
+@pytest.mark.parametrize(
+    ("saved_profile", "error_message", "adapter_error"),
+    [
+        (
+            TranscriptionProfile(model="unknown-model"),
+            "Unsupported built-in Whisper model 'unknown-model'",
+            "Unsupported built-in Whisper model 'unknown-model'.",
+        ),
+        (
+            TranscriptionProfile(device="tpu"),
+            "Unsupported Whisper device 'tpu'",
+            None,
+        ),
+        (
+            TranscriptionProfile(device="cuda"),
+            "Whisper device 'cuda' is unavailable in this runtime",
+            "Whisper device 'cuda' is unavailable in this runtime.",
+        ),
+        (
+            TranscriptionProfile(language="klingon"),
+            "Unsupported audio language 'klingon'",
+            None,
+        ),
+        (
+            TranscriptionProfile(model="tiny.en", language="es"),
+            "English-only Whisper model 'tiny.en'",
+            None,
+        ),
+    ],
+    ids=(
+        "model",
+        "invalid-device",
+        "unavailable-device",
+        "language",
+        "english-model-language",
+    ),
+)
+def test_invalid_saved_profile_fails_before_preprocessing_without_fallback(
+    monkeypatch,
+    saved_profile,
+    error_message,
+    adapter_error,
+):
+    monkeypatch.setattr(
+        process_input_module,
+        "load_app_config",
+        lambda: {"preferred_transcription_profile": saved_profile.to_dict()},
+    )
+    monkeypatch.setattr(
+        process_input_module.whisper,
+        "tokenizer",
+        SimpleNamespace(
+            LANGUAGES={"en": "english", "es": "spanish"},
+            TO_LANGUAGE_CODE={"english": "en", "spanish": "es"},
+        ),
+        raising=False,
+    )
+    if adapter_error:
+        monkeypatch.setattr(
+            process_input_module,
+            "WhisperTimestampedTranscriber",
+            lambda _provider, _model_spec: (_ for _ in ()).throw(
+                TranscriptionConfigurationError(adapter_error)
+            ),
+        )
+    monkeypatch.setattr(
+        process_input_module,
+        "prepare_transcription_audio",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("preprocessing must not start for an invalid saved profile")
+        ),
+    )
+
+    with pytest.raises(ValueError, match=error_message):
+        process_input_module.process_input(
+            SimpleNamespace(
+                input="input.mp3",
+                checkpoints=None,
+                segments=None,
+                language=None,
+                model=None,
+                device=None,
+                cleaning_mode="off",
+            )
+        )
 
 
 @pytest.mark.parametrize(

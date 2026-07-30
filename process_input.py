@@ -9,16 +9,20 @@ import whisper_timestamped as whisper
 from pydub import AudioSegment, effects as audio_effects
 from config import AUDIO_CACHE_DIR, TMP_DIR
 from modules import (
-    DEFAULT_DEVICE,
-    DEFAULT_MODEL_NAME,
+    AUTO_TRANSCRIPTION_LANGUAGE,
+    DEFAULT_TRANSCRIPTION_LANGUAGE,
     ModelSpec,
     TranscriptionRun,
     TranscriptionSegment,
     WhisperTimestampedTranscriber,
     convert_hhmmss_to_ms,
     format_ms_duration,
+    load_app_config,
     load_cleaning_settings,
+    resolve_transcription_profile,
+    resolve_whisper_language,
     save_cleaning_settings,
+    validate_model_language_compatibility,
 )
 
 
@@ -86,8 +90,8 @@ WORKING_AUDIO_FORMAT = "wav"
 WORKING_AUDIO_FILENAME = f"working_input_audio.{WORKING_AUDIO_FORMAT}"
 SUPPORTED_CLEANING_MODES = ("off", "basic", "speechbrain")
 DEFAULT_CLEANING_MODE = "off"
-DEFAULT_AUDIO_LANGUAGE = "en"
-AUTO_AUDIO_LANGUAGE = "auto"
+DEFAULT_AUDIO_LANGUAGE = DEFAULT_TRANSCRIPTION_LANGUAGE
+AUTO_AUDIO_LANGUAGE = AUTO_TRANSCRIPTION_LANGUAGE
 PREPROCESSED_AUDIO_FILENAME_TEMPLATE = f"working_input_audio_{{}}.{WORKING_AUDIO_FORMAT}"
 SPEECHBRAIN_MODEL_SOURCE = "speechbrain/metricgan-plus-voicebank"
 SPEECHBRAIN_MODEL_CACHE_DIRNAME = "speechbrain_metricgan_plus_voicebank"
@@ -103,39 +107,7 @@ def resolve_audio_language(language):
     English for backward compatibility. An explicit ``"auto"`` selection
     returns ``None``, which tells Whisper to detect the language automatically.
     """
-    if language is None:
-        return DEFAULT_AUDIO_LANGUAGE
-    if not isinstance(language, str):
-        raise ValueError("Audio language must be a Whisper language code/name or 'auto'.")
-
-    normalized_language = language.strip().lower()
-    if not normalized_language:
-        raise ValueError("Audio language must be a Whisper language code/name or 'auto'.")
-    if normalized_language == AUTO_AUDIO_LANGUAGE:
-        return None
-
-    tokenizer = getattr(whisper, "tokenizer", None)
-    supported_languages = getattr(tokenizer, "LANGUAGES", None)
-    language_aliases = getattr(tokenizer, "TO_LANGUAGE_CODE", None)
-    if isinstance(supported_languages, dict) and supported_languages:
-        if normalized_language in supported_languages:
-            return normalized_language
-        if isinstance(language_aliases, dict):
-            language_code = language_aliases.get(normalized_language)
-            if language_code in supported_languages:
-                return language_code
-        raise ValueError(
-            f"Unsupported audio language '{language}'. Use a Whisper language code/name or 'auto'."
-        )
-
-    # Some lightweight/compatible Whisper implementations do not expose the
-    # tokenizer registry. They can still accept conventional ISO-style codes;
-    # the official runtime takes the stricter registry-backed branch above.
-    if re.fullmatch(r"[a-z]{2,3}", normalized_language):
-        return normalized_language
-    raise ValueError(
-        f"Unsupported audio language '{language}'. Use a two- or three-letter language code or 'auto'."
-    )
+    return resolve_whisper_language(whisper, language)
 
 def validate_audio_file(file_path):
     if not os.path.exists(file_path):
@@ -625,34 +597,41 @@ def generate_segments_from_checkpoints(checkpoints, total_duration_ms):
 def process_input(args):
     # extract command line args and set defaults
     checkpoints = args.checkpoints
-    explicit_cleaning_mode = getattr(args, "cleaning_mode", None)
-    cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
     segments = args.segments
     input_path = args.input
 
     if not input_path:
         raise ValueError("Input file path is required.")
 
-    audio_language = resolve_audio_language(args.language)
+    # checkpoints and segments are mutually exclusive
+    if checkpoints and segments:
+        raise ValueError("Cannot specify both checkpoints and segments simultaneously.")
+
+    app_config = load_app_config()
+    effective_profile = resolve_transcription_profile(
+        saved_profile=app_config.get("preferred_transcription_profile"),
+        model=getattr(args, "model", None),
+        device=getattr(args, "device", None),
+        language=getattr(args, "language", None),
+    )
+    audio_language = resolve_audio_language(effective_profile.language)
     if audio_language is None:
         logging.info("Using automatic audio language detection.")
     else:
         logging.info(f"Using transcription language '{audio_language}'.")
 
-    # checkpoints and segments are mutually exclusive
-    if checkpoints and segments:
-        raise ValueError("Cannot specify both checkpoints and segments simultaneously.")
-
-    requested_model = getattr(args, "model", None)
-    requested_device = getattr(args, "device", None)
     model_spec = ModelSpec(
-        name=DEFAULT_MODEL_NAME if requested_model is None else requested_model,
-        device=DEFAULT_DEVICE if requested_device is None else requested_device,
+        name=effective_profile.model,
+        device=effective_profile.device,
     )
+    validate_model_language_compatibility(model_spec, audio_language)
     transcriber = WhisperTimestampedTranscriber(whisper, model_spec)
     logging.info(
         f"Using built-in Whisper model '{model_spec.name}' on device '{model_spec.device}'."
     )
+
+    explicit_cleaning_mode = getattr(args, "cleaning_mode", None)
+    cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
 
     # Create the temporary directory if it doesn't exist
     if not os.path.exists(TMP_DIR):
