@@ -1,10 +1,8 @@
 import logging
 import datetime
-import json
 import os
-import re
 
-from config import TMP_DIR
+from modules import TranscriptionRun
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
@@ -92,17 +90,10 @@ def generate_subtitle_entry(index, start_time, end_time, text):
     end_srt = convert_to_srt_time(end_time)
     return f"{index}\n{start_srt} --> {end_srt}\n{text}\n\n"
 
-def create_srt_content(json_files):
-    segments = []
-    for json_file in json_files:
-        with open(f"{TMP_DIR}{json_file}", 'r', encoding='utf-8') as file:
-            data = json.load(file)
-            offset = extract_time_from_filename(json_file)
-            if offset is not None:
-                for segment in data['segments']:
-                    segment['start'] += offset
-                    segment['end'] += offset
-            segments.extend(data['segments'])
+def create_srt_content(transcription_run):
+    """Create legacy-compatible SRT content from a canonical transcription run."""
+    if not isinstance(transcription_run, TranscriptionRun):
+        raise TypeError("SRT generation requires a canonical TranscriptionRun.")
 
     index = 1
     current_text = None
@@ -110,18 +101,20 @@ def create_srt_content(json_files):
     end_time = None
     entries = []
 
-    for segment in segments:
-        if current_text is not None and current_text != segment['text']:
+    for segment in transcription_run.segments:
+        segment_start = segment.start_ms / 1000
+        segment_end = segment.end_ms / 1000
+        if current_text is not None and current_text != segment.text:
             entries.append(generate_subtitle_entry(index, start_time, end_time, current_text))
             index += 1
-            current_text = segment['text']
-            start_time = segment['start']
-            end_time = segment['end']
+            current_text = segment.text
+            start_time = segment_start
+            end_time = segment_end
         else:
             if current_text is None:
-                current_text = segment['text']
-                start_time = segment['start']
-            end_time = segment['end']
+                current_text = segment.text
+                start_time = segment_start
+            end_time = segment_end
 
     if current_text is not None:
         entries.append(generate_subtitle_entry(index, start_time, end_time, current_text))
@@ -153,42 +146,11 @@ def merge_srt_content(srt1_content, srt2_content):
     merged_srt_content = "\n\n".join(sub.to_srt_block() for sub in merged_subtitles)
     return merged_srt_content
 
-def extract_time_from_filename(filename):
-    """
-    Extract the time information from the file name and convert it to seconds.
-
-    :param filename: str, the file name which contains the time information
-    :return: time_in_seconds, the float time in seconds format or None if there is a format mismatch
-    """
-    
-    # Use regex to find the time pattern in the filename.
-    match = re.search(r'(\d{6})_(\d{6})\.json$', filename)
-    
-    if match:
-        # If a matching segment is found, isolate the required time segment (the second group in this case).
-        time_segment = match.group(1)  # e.g., "004408"
-
-        # Split the time segment into hours, minutes, and seconds.
-        # We're assuming here that the time is represented in a 'hhmmss' format.
-        hours, remainder = divmod(int(time_segment), 10000)
-        minutes, seconds = divmod(remainder, 100)
-
-        formatted_time = hours * 3600 + minutes * 60 + seconds
-        return formatted_time
-    else:
-        # If the regex finds no match, there's a format mismatch. Handle as appropriate.
-        logging.info("The filename does not match the expected format.")
-        return None
-
-def process_directory(output_path, merge_subtitles=False):
-    # Gather all JSON files in the directory
-    json_files = sorted([file for file in os.listdir(TMP_DIR) if file.endswith('.json')])
-    logging.info(f"Found {len(json_files)} speech recognition JSON file(s) for processing.")
-
+def process_directory(output_path, transcription_run, merge_subtitles=False):
     try:
-        logging.info(f"Processing speech recognition JSON files")
-        srt_content = create_srt_content(json_files)
-        logging.info(f"Completed processing speech recognition JSON files")
+        logging.info("Processing canonical transcription run")
+        srt_content = create_srt_content(transcription_run)
+        logging.info("Completed processing canonical transcription run")
 
         if merge_subtitles and os.path.exists(output_path):
             # If the merge flag is set, merge the new subtitles with the existing ones.
@@ -201,13 +163,13 @@ def process_directory(output_path, merge_subtitles=False):
         with open(output_path, 'w', encoding='utf-8') as srt_output_file:
             srt_output_file.write(srt_content.strip())
     except Exception as e:
-        logging.error(f"An error occurred while processing speech recognition JSON files: {str(e)}", exc_info=True)
+        logging.error(f"An error occurred while processing the canonical transcription run: {str(e)}", exc_info=True)
         raise
 
     logging.info("All files have been processed.")
 
-def generate_output(args):
+def generate_output(args, transcription_run):
     output_path = args.output or os.path.dirname(args.input)
     output_path = validate_output(output_path)
     merge_subtitles = args.merge
-    process_directory(output_path, merge_subtitles)
+    process_directory(output_path, transcription_run, merge_subtitles)

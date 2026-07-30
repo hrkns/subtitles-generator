@@ -9,6 +9,7 @@ Subtitles Generator is a versatile tool designed to generate subtitles (SRT file
 - Customizable checkpoints for subtitle segments.
 - Ability to specify specific audio segments for processing.
 - Language specification for the audio content.
+- Selectable built-in Whisper models and explicit CPU, CUDA, or MPS device control in the CLI.
 - Control over the output file path and naming.
 - Graphical User Interface (GUI) for simplified operation.
 
@@ -18,7 +19,7 @@ Subtitles Generator is a versatile tool designed to generate subtitles (SRT file
 
 ## Installation
 
-- This application relies on **[`whisper_timestamped`](https://github.com/linto-ai/whisper-timestamped)** for transcription and still depends on its external system prerequisites where applicable. Refer to its [installation](https://github.com/linto-ai/whisper-timestamped#installation) instructions if you need help with system-level setup such as FFmpeg.
+- This application relies on **[`whisper_timestamped`](https://github.com/linto-ai/whisper-timestamped)** for transcription and still depends on its external system prerequisites where applicable. The validated transcription pair is pinned to `whisper-timestamped==1.15.9` and `openai-whisper==20250625`. Refer to the upstream installation instructions if you need help with system-level setup such as FFmpeg.
 
 - Clone this repository or download the source code. Install the default runtime dependencies by running either `install_dependencies.cmd` or `install_dependencies.sh`.
   - This base install now covers the core transcription stack plus the default `off` and `basic` cleaning modes.
@@ -80,6 +81,10 @@ The application can also be initiated with specific parameters detailed below:
 
 - `-l` or `--language`: The language of the audio content. Use a Whisper language code or name, or use `auto` to ask Whisper to detect the language. Supported languages and how the Whisper AI models perform for each one can be found [here](https://github.com/openai/whisper#available-models-and-languages). Omitting this option continues to default to `en` (English) for backward compatibility.
 
+- `--model`: A built-in model name reported by the installed Whisper provider, such as `tiny`, `base`, `small`, `medium`, or a supported English/turbo variant. Names are validated dynamically before media preprocessing. Omitting the option keeps `tiny` as the default; paths and Hugging Face identifiers are intentionally rejected at this stage.
+
+- `--device`: The inference device: `auto`, `cpu`, `cuda`, or `mps`. Omitting the option is equivalent to `auto`, preserving Whisper's provider-selected CUDA-when-available, otherwise CPU behavior. Explicit `cuda` or `mps` requests are capability-checked before preprocessing and fail without falling back when unavailable.
+
 - `--cleaning-mode`: Optional preprocessing mode to apply once to the normalized working audio before segmentation and transcription. Supported values are `off`, `basic`, and `speechbrain`.
   - `off` keeps the normalized working WAV unchanged.
   - `basic` uses the built-in lightweight cleanup chain and does not require extra model downloads.
@@ -139,25 +144,31 @@ To opt into automatic language detection instead:
 python main.py -i /path/to/audio.mp3 --language auto
 ```
 
-8. Using the lightweight cleaning pipeline:
+8. Selecting a larger built-in model on CPU:
+
+```
+python main.py -i /path/to/audio.mp3 --model small --device cpu
+```
+
+9. Using the lightweight cleaning pipeline:
 
 ```
 python main.py -i /path/to/audio.mp3 --cleaning-mode basic
 ```
 
-9. Using the SpeechBrain cleaning pipeline:
+10. Using the SpeechBrain cleaning pipeline:
 
 ```
 python main.py -i /path/to/audio.mp3 --cleaning-mode speechbrain
 ```
 
-10. Saving a preferred cleaning mode for future runs:
+11. Saving a preferred cleaning mode for future runs:
 
 ```
 python main.py -i /path/to/audio.mp3 --cleaning-mode basic --save-cleaning-mode
 ```
 
-11. Temporarily overriding a saved preferred cleaning mode for one run:
+12. Temporarily overriding a saved preferred cleaning mode for one run:
 
 ```
 python main.py -i /path/to/audio.mp3 --cleaning-mode off
@@ -188,6 +199,23 @@ python -m pytest --cov=. --cov-report=term-missing:skip-covered --cov-report=htm
 To make this workflow an actual branch gate, configure the GitHub repository branch protection rules to require the `Pytest` check before merge.
 
 The current suite focuses on deterministic helper logic and output-path/time handling without requiring Whisper, MoviePy, `python-magic`, or real media assets.
+
+An opt-in smoke test can exercise a real, already-cached `tiny` model on CPU. It verifies the provider-derived checkpoint checksum and blocks network access, so it skips rather than downloading a missing or invalid model. On PowerShell:
+
+```
+$env:SUBTITLES_RUN_WHISPER_SMOKE="1"
+python -m pytest tests/test_whisper_smoke.py -m whisper_smoke
+```
+
+On Linux or macOS:
+
+```
+SUBTITLES_RUN_WHISPER_SMOKE=1 python -m pytest tests/test_whisper_smoke.py -m whisper_smoke
+```
+
+## Canonical Transcription Contract
+
+Provider responses are normalized immediately into application-owned run, segment, and word structures with integer millisecond timings and optional confidence values. One Whisper model instance is loaded per generation run and reused across every application-created audio segment. SRT generation consumes only this canonical contract, keeping provider-specific dictionaries out of formatting and output code.
 
 ## Accuracy Evaluation
 

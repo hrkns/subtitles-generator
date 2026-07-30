@@ -22,8 +22,8 @@ def run():
 
         # Run the program or print the version
         if not args.version:
-            process_input(args)
-            generate_output(args)
+            transcription_run = process_input(args)
+            generate_output(args, transcription_run)
         else:
             logging.info(f"Version {APP_VERSION}")
     except Exception as e:

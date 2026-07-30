@@ -1,6 +1,5 @@
 import datetime
 import importlib
-import json
 import logging
 import os
 import re
@@ -9,7 +8,18 @@ import magic
 import whisper_timestamped as whisper
 from pydub import AudioSegment, effects as audio_effects
 from config import AUDIO_CACHE_DIR, TMP_DIR
-from modules import convert_hhmmss_to_ms, format_ms_duration, load_cleaning_settings, save_cleaning_settings
+from modules import (
+    DEFAULT_DEVICE,
+    DEFAULT_MODEL_NAME,
+    ModelSpec,
+    TranscriptionRun,
+    TranscriptionSegment,
+    WhisperTimestampedTranscriber,
+    convert_hhmmss_to_ms,
+    format_ms_duration,
+    load_cleaning_settings,
+    save_cleaning_settings,
+)
 
 
 MOVIEPY_INSTALL_HINT = (
@@ -419,26 +429,15 @@ def parse_segments(segments_str, total_duration_ms):
 def filter_zero_length_segments(segments):
     return [(start, end) for start, end in segments if start < end]
 
-def write_transcription_json(result, output_json_file):
-    try:
-        with open(output_json_file, 'w', encoding='utf-8') as file:
-            json.dump(result, file, ensure_ascii=False, indent=2)
-    except Exception:
-        if os.path.exists(output_json_file):
-            try:
-                os.remove(output_json_file)
-            except Exception:
-                logging.warning(f"Could not remove partial transcription JSON file {output_json_file}.", exc_info=True)
-        raise
+def process_audio_segments(input_audio, segments_to_process, audio_language, transcriber):
+    """Transcribe application-created chunks into one canonical, absolute-time run."""
+    canonical_segments = []
+    detected_languages = []
 
-def process_audio_segments(input_audio, segments_to_process, audio_language, speech_to_text_model, output_json_template):
-    # This function assumes the existence of a 'whisper' module and 'model' variable.
-    # These are not standard Python or known third-party libraries as of the last update in 2022.
-    # Ensure your environment contains these, or replace them with the actual modules and methods you're using for audio processing.
-
-    segment_number = 1
-
-    for segment_to_process in segments_to_process:
+    for segment_number, segment_to_process in enumerate(
+        sorted(segments_to_process, key=lambda segment: (segment[0], segment[1])),
+        start=1,
+    ):
         # Convert the checkpoint to milliseconds
         segment_start = segment_to_process[0]
         segment_end = segment_to_process[1]
@@ -457,20 +456,25 @@ def process_audio_segments(input_audio, segments_to_process, audio_language, spe
             audio_segment.export(temp_audio_file, format=output_format)
             logging.info("Created temporary audio segment.")
 
-            # Transcribe the audio segment
+            # Transcribe and normalize the audio segment through the provider boundary.
             logging.info("Transforming speech segment to text...")
-            segment_audio = whisper.load_audio(temp_audio_file)
-            logging.info("Loaded audio segment. Transcribing...")
             try:
-                result = whisper.transcribe(speech_to_text_model, segment_audio, language=audio_language)
+                chunk_run = transcriber.transcribe(temp_audio_file, language=audio_language)
             except Exception as e:
                 raise RuntimeError(f"An error occurred while transcribing the audio segment #{segment_number}: {str(e)}") from e
-            logging.info("Transformed speech segment to text. Writing to tmp JSON file...")
-
-            # Save the result to a JSON file
-            output_json_file = output_json_template.format(format_ms_duration(segment_start) + "_" + format_ms_duration(segment_end))
-            write_transcription_json(result, output_json_file)
-            logging.info(f'Content has been written to the file {output_json_file}')
+            if not isinstance(chunk_run, TranscriptionRun):
+                raise RuntimeError(
+                    f"Transcriber returned an invalid result for audio segment #{segment_number}; "
+                    "expected TranscriptionRun."
+                )
+            offset_run = chunk_run.with_offset(
+                segment_start,
+                start_index=len(canonical_segments),
+            )
+            canonical_segments.extend(offset_run.segments)
+            if chunk_run.language:
+                detected_languages.append(chunk_run.language)
+            logging.info("Transformed speech segment to canonical timed text.")
         finally:
             if os.path.exists(temp_audio_file):
                 try:
@@ -480,8 +484,33 @@ def process_audio_segments(input_audio, segments_to_process, audio_language, spe
 
         logging.info(f"Completed processing for segment {segment_number}")
 
-        # Prepare for the next segment
-        segment_number += 1  # Adjusted from 1000 to 1 for logical sequencing
+    # Overlapping user-selected chunks can interleave. Keep a stable absolute-time
+    # order and assign application-owned IDs after every provider result is combined.
+    ordered_segments = sorted(canonical_segments, key=lambda segment: segment.start_ms)
+    reindexed_segments = tuple(
+        TranscriptionSegment(
+            id=str(index),
+            text=segment.text,
+            start_ms=segment.start_ms,
+            end_ms=segment.end_ms,
+            words=segment.words,
+            confidence=segment.confidence,
+        )
+        for index, segment in enumerate(ordered_segments)
+    )
+    unique_languages = tuple(dict.fromkeys(detected_languages))
+    resolved_language = (
+        audio_language
+        if audio_language is not None
+        else unique_languages[0] if len(unique_languages) == 1 else None
+    )
+    return TranscriptionRun(
+        run_id="segmented-audio",
+        source_media_id="working-audio",
+        model_spec=transcriber.model_spec,
+        language=resolved_language,
+        segments=reindexed_segments,
+    )
 
 def generate_time_checkpoints(pattern, total_milliseconds):
     """
@@ -614,6 +643,17 @@ def process_input(args):
     if checkpoints and segments:
         raise ValueError("Cannot specify both checkpoints and segments simultaneously.")
 
+    requested_model = getattr(args, "model", None)
+    requested_device = getattr(args, "device", None)
+    model_spec = ModelSpec(
+        name=DEFAULT_MODEL_NAME if requested_model is None else requested_model,
+        device=DEFAULT_DEVICE if requested_device is None else requested_device,
+    )
+    transcriber = WhisperTimestampedTranscriber(whisper, model_spec)
+    logging.info(
+        f"Using built-in Whisper model '{model_spec.name}' on device '{model_spec.device}'."
+    )
+
     # Create the temporary directory if it doesn't exist
     if not os.path.exists(TMP_DIR):
         os.makedirs(TMP_DIR)
@@ -640,15 +680,34 @@ def process_input(args):
     else:
         # If no segments/checkpoints, process entire audio
         segments_to_process = [(0, total_duration_ms)]
+    segments_to_process = sorted(
+        segments_to_process,
+        key=lambda segment_range: (segment_range[0], segment_range[1]),
+    )
 
-    # Load the speech recognition model
-    logging.info("Loading speech recognition model...")
-    # TODO: be able to specify the model to use in the command line
-    speech_to_text_model = whisper.load_model("tiny")
-    logging.info("Speech recognition model loaded.")
-
-    # Process the audio segments
-    # The speech to text result for each segment will be saved to a JSON file.
-    # The content of the generated JSON files is used then in the generate_output.py script as input to generate the final subtitles output.
-    output_json_template = os.path.join(TMP_DIR, "speech_recognition_result_segment_{}.json")
-    process_audio_segments(input_audio, segments_to_process, audio_language, speech_to_text_model, output_json_template)
+    segmented_run = process_audio_segments(
+        input_audio,
+        segments_to_process,
+        audio_language,
+        transcriber,
+    )
+    segmentation_mode = "checkpoints" if checkpoints else "segments" if segments else "full"
+    return TranscriptionRun(
+        run_id="current-run",
+        source_media_id=input_path,
+        model_spec=model_spec,
+        language=segmented_run.language,
+        preprocessing_settings={"cleaning_mode": cleaning_mode},
+        segmentation_settings={
+            "mode": segmentation_mode,
+            "requested_value": checkpoints or segments,
+            "ranges_ms": [
+                {"start_ms": start_ms, "end_ms": end_ms}
+                for start_ms, end_ms in segments_to_process
+            ],
+        },
+        decoding_settings={
+            "requested_language": "auto" if audio_language is None else audio_language,
+        },
+        segments=segmented_run.segments,
+    )

@@ -1,4 +1,5 @@
-whisper-timestamped
+whisper-timestamped==1.15.9
+openai-whisper==20250625
 pydub
 python-magic; platform_system != "Windows"
 python-magic-bin; platform_system == "Windows"

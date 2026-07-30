@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import types
@@ -8,6 +7,14 @@ import pytest
 from pydub.exceptions import CouldntDecodeError
 
 import process_input as process_input_module
+from transcription import (
+    ModelSpec,
+    TranscriptionContractError,
+    TranscriptionRun,
+    TranscriptionSegment,
+    TranscriptionWord,
+    WhisperTimestampedTranscriber,
+)
 
 
 class FakeAudioSegmentSlice:
@@ -27,6 +34,30 @@ class FakeInputAudio:
     def __getitem__(self, item):
         self.segment_requests.append((item.start, item.stop))
         return FakeAudioSegmentSlice(self.exported_paths)
+
+
+class FakeTranscriber:
+    def __init__(self, results, model_spec=None):
+        self.results = list(results)
+        self.model_spec = model_spec or ModelSpec()
+        self.calls = []
+
+    def transcribe(self, audio_path, language=None):
+        self.calls.append((audio_path, language))
+        result = self.results.pop(0)
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+
+def make_chunk_run(*, model_spec=None, language=None, segments=()):
+    return TranscriptionRun(
+        run_id="chunk-run",
+        source_media_id="chunk.wav",
+        model_spec=model_spec or ModelSpec(),
+        language=language,
+        segments=segments,
+    )
 
 
 class FailingExportAudioSegmentSlice:
@@ -796,183 +827,310 @@ def test_apply_audio_cleaning_validates_already_resolved_mode():
         )
 
 
-def test_process_audio_segments_exports_transcribes_and_writes_json(tmp_path, monkeypatch):
+def test_process_audio_segments_returns_one_canonical_run_with_absolute_timing(tmp_path, monkeypatch):
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
 
+    model_spec = ModelSpec(name="small", device="cpu")
+    first_chunk = make_chunk_run(
+        model_spec=model_spec,
+        language="en",
+        segments=(
+            TranscriptionSegment(
+                id="provider-first",
+                text=" later from first chunk",
+                start_ms=2500,
+                end_ms=2700,
+                words=(
+                    TranscriptionWord(
+                        text=" later",
+                        start_ms=2500,
+                        end_ms=2600,
+                        confidence=0.9,
+                    ),
+                ),
+            ),
+        ),
+    )
+    second_chunk = make_chunk_run(
+        model_spec=model_spec,
+        language="en",
+        segments=(
+            TranscriptionSegment(
+                id="provider-second-a",
+                text=" earlier from second chunk",
+                start_ms=0,
+                end_ms=100,
+                words=(TranscriptionWord(" earlier", 10, 90),),
+            ),
+            TranscriptionSegment(
+                id="provider-second-b",
+                text=" tied start",
+                start_ms=500,
+                end_ms=800,
+            ),
+        ),
+    )
+    transcriber = FakeTranscriber([first_chunk, second_chunk], model_spec=model_spec)
     input_audio = FakeInputAudio()
-    loaded_audio_paths = []
-    transcribe_calls = []
 
-    def fake_load_audio(file_path):
-        loaded_audio_paths.append(file_path)
-        return f"loaded:{file_path}"
-
-    def fake_transcribe(model, audio, language=None):
-        transcribe_calls.append((model, audio, language))
-        return {"segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]}
-
-    monkeypatch.setattr(process_input_module.whisper, "load_audio", fake_load_audio)
-    monkeypatch.setattr(process_input_module.whisper, "transcribe", fake_transcribe)
-
-    output_json_template = f"{tmp_path}{os.sep}result_{{}}.json"
-
-    process_input_module.process_audio_segments(
+    result = process_input_module.process_audio_segments(
         input_audio,
-        [(0, 2000), (2000, 4000)],
+        # Intentionally out of order and overlapping. The first processed chunk is
+        # 0-3000, then 2000-5000.
+        [(2000, 5000), (0, 3000)],
         "en",
-        "fake-model",
-        output_json_template,
+        transcriber,
     )
 
     temp_audio_1 = os.path.join(process_input_module.TMP_DIR, "temp_segment_1.wav")
     temp_audio_2 = os.path.join(process_input_module.TMP_DIR, "temp_segment_2.wav")
-    output_json_1 = tmp_path / "result_000000_000002.json"
-    output_json_2 = tmp_path / "result_000002_000004.json"
-
-    assert input_audio.segment_requests == [(0, 2000), (2000, 4000)]
+    assert isinstance(result, TranscriptionRun)
+    assert result.run_id == "segmented-audio"
+    assert result.source_media_id == "working-audio"
+    assert result.model_spec == model_spec
+    assert result.language == "en"
+    assert input_audio.segment_requests == [(0, 3000), (2000, 5000)]
     assert input_audio.exported_paths == [(temp_audio_1, "wav"), (temp_audio_2, "wav")]
-    assert loaded_audio_paths == [temp_audio_1, temp_audio_2]
-    assert transcribe_calls == [
-        ("fake-model", f"loaded:{temp_audio_1}", "en"),
-        ("fake-model", f"loaded:{temp_audio_2}", "en"),
+    assert transcriber.calls == [(temp_audio_1, "en"), (temp_audio_2, "en")]
+
+    # Absolute-time ordering is stable for the two segments starting at 2500 ms,
+    # and application IDs replace provider-owned IDs after all chunks are merged.
+    assert [
+        (segment.id, segment.text, segment.start_ms, segment.end_ms)
+        for segment in result.segments
+    ] == [
+        ("0", " earlier from second chunk", 2000, 2100),
+        ("1", " later from first chunk", 2500, 2700),
+        ("2", " tied start", 2500, 2800),
     ]
-    assert json.loads(output_json_1.read_text(encoding="utf-8")) == {
-        "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]
-    }
-    assert json.loads(output_json_2.read_text(encoding="utf-8")) == {
-        "segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]
-    }
+    assert result.segments[0].words == (
+        TranscriptionWord(" earlier", 2010, 2090),
+    )
+    assert result.segments[1].words == (
+        TranscriptionWord(" later", 2500, 2600, 0.9),
+    )
     assert not Path(temp_audio_1).exists()
     assert not Path(temp_audio_2).exists()
 
 
-def test_process_audio_segments_passes_none_to_whisper_for_automatic_language_detection(tmp_path, monkeypatch):
+def test_process_audio_segments_reuses_real_whisper_transcriber_across_chunks(
+    tmp_path,
+    monkeypatch,
+):
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
 
-    input_audio = FakeInputAudio()
-    transcribe_calls = []
+    class FakeWhisperProvider:
+        def __init__(self):
+            self.model = object()
+            self.load_model_calls = []
+            self.load_audio_calls = []
+            self.transcribe_calls = []
+            self.results = [
+                {
+                    "language": "en",
+                    "segments": [
+                        {
+                            "id": 40,
+                            "text": " first",
+                            "start": 0.5,
+                            "end": 1.25,
+                            "words": [
+                                {
+                                    "word": " first",
+                                    "start": 0.6,
+                                    "end": 1.1,
+                                }
+                            ],
+                        }
+                    ],
+                },
+                {
+                    "language": "en",
+                    "segments": [
+                        {
+                            "id": 3,
+                            "text": " second",
+                            "start": 0.25,
+                            "end": 0.75,
+                            "words": [
+                                {
+                                    "word": " second",
+                                    "start": 0.3,
+                                    "end": 0.7,
+                                }
+                            ],
+                        }
+                    ],
+                },
+            ]
 
-    monkeypatch.setattr(process_input_module.whisper, "load_audio", lambda file_path: file_path)
+        def available_models(self):
+            return ("tiny",)
 
-    def fake_transcribe(model, audio, language=None):
-        transcribe_calls.append((model, audio, language))
-        return {"segments": []}
+        def load_model(self, model_name, **kwargs):
+            self.load_model_calls.append((model_name, kwargs))
+            return self.model
 
-    monkeypatch.setattr(process_input_module.whisper, "transcribe", fake_transcribe)
+        def load_audio(self, audio_path):
+            self.load_audio_calls.append(audio_path)
+            return f"loaded:{audio_path}"
 
-    process_input_module.process_audio_segments(
-        input_audio,
-        [(0, 2000)],
-        None,
-        "fake-model",
-        f"{tmp_path}{os.sep}result_{{}}.json",
+        def transcribe(self, model, audio, language=None):
+            self.transcribe_calls.append((model, audio, language))
+            return self.results.pop(0)
+
+    provider = FakeWhisperProvider()
+    transcriber = WhisperTimestampedTranscriber(provider, ModelSpec())
+
+    result = process_input_module.process_audio_segments(
+        FakeInputAudio(),
+        # The chunk orchestrator must impose chronological order before invoking
+        # the real provider adapter.
+        [(2000, 4000), (0, 2000)],
+        "en",
+        transcriber,
     )
 
-    assert transcribe_calls == [
-        ("fake-model", os.path.join(process_input_module.TMP_DIR, "temp_segment_1.wav"), None)
+    temp_audio_1 = os.path.join(process_input_module.TMP_DIR, "temp_segment_1.wav")
+    temp_audio_2 = os.path.join(process_input_module.TMP_DIR, "temp_segment_2.wav")
+    assert provider.load_model_calls == [("tiny", {})]
+    assert provider.load_audio_calls == [temp_audio_1, temp_audio_2]
+    assert provider.transcribe_calls == [
+        (provider.model, f"loaded:{temp_audio_1}", "en"),
+        (provider.model, f"loaded:{temp_audio_2}", "en"),
     ]
+    assert isinstance(result, TranscriptionRun)
+    assert result.model_spec == ModelSpec()
+    assert result.language == "en"
+    assert result.segments == (
+        TranscriptionSegment(
+            id="0",
+            text=" first",
+            start_ms=500,
+            end_ms=1250,
+            words=(TranscriptionWord(" first", 600, 1100),),
+        ),
+        TranscriptionSegment(
+            id="1",
+            text=" second",
+            start_ms=2250,
+            end_ms=2750,
+            words=(TranscriptionWord(" second", 2300, 2700),),
+        ),
+    )
 
 
-def test_process_audio_segments_wraps_transcription_failures(tmp_path, monkeypatch):
+def test_process_audio_segments_forwards_auto_language_and_keeps_detection(tmp_path, monkeypatch):
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
 
-    input_audio = FakeInputAudio()
+    transcriber = FakeTranscriber(
+        [
+            make_chunk_run(language="es"),
+            make_chunk_run(language="es"),
+        ]
+    )
 
-    monkeypatch.setattr(process_input_module.whisper, "load_audio", lambda file_path: file_path)
+    result = process_input_module.process_audio_segments(
+        FakeInputAudio(),
+        [(0, 1000), (1000, 2000)],
+        None,
+        transcriber,
+    )
 
-    def fake_transcribe(model, audio, language=None):
-        raise RuntimeError("transcription failed")
+    assert [language for _audio_path, language in transcriber.calls] == [None, None]
+    assert result.language == "es"
 
-    monkeypatch.setattr(process_input_module.whisper, "transcribe", fake_transcribe)
 
-    with pytest.raises(RuntimeError, match="audio segment #1: transcription failed") as exc_info:
+@pytest.mark.parametrize(
+    "transcription_error",
+    [
+        RuntimeError("provider failed"),
+        TranscriptionContractError("provider result could not be normalized"),
+    ],
+    ids=["provider-transcription", "provider-normalization"],
+)
+def test_process_audio_segments_adds_segment_context_to_transcriber_errors(
+    tmp_path,
+    monkeypatch,
+    transcription_error,
+):
+    monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
+    transcriber = FakeTranscriber([transcription_error])
+
+    with pytest.raises(
+        RuntimeError,
+        match=rf"audio segment #1: {str(transcription_error)}",
+    ) as exc_info:
         process_input_module.process_audio_segments(
-            input_audio,
+            FakeInputAudio(),
             [(0, 2000)],
             "en",
-            "fake-model",
-            f"{tmp_path}{os.sep}result_{{}}.json",
+            transcriber,
         )
 
-    assert isinstance(exc_info.value.__cause__, RuntimeError)
-    assert str(exc_info.value.__cause__) == "transcription failed"
-    assert not (tmp_path / "result_000000_000002.json").exists()
+    assert exc_info.value.__cause__ is transcription_error
     assert not (tmp_path / "temp_segment_1.wav").exists()
 
 
-def test_process_audio_segments_preserves_transcription_error_when_temp_cleanup_fails(tmp_path, monkeypatch, caplog):
+def test_process_audio_segments_preserves_transcription_error_when_temp_cleanup_fails(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
-
-    input_audio = FakeInputAudio()
-
-    monkeypatch.setattr(process_input_module.whisper, "load_audio", lambda file_path: file_path)
-
-    def fake_transcribe(model, audio, language=None):
-        raise RuntimeError("transcription failed")
+    transcription_error = RuntimeError("transcription failed")
+    transcriber = FakeTranscriber([transcription_error])
 
     def fake_remove(file_path):
         raise PermissionError("file is locked")
 
-    monkeypatch.setattr(process_input_module.whisper, "transcribe", fake_transcribe)
     monkeypatch.setattr(process_input_module.os, "remove", fake_remove)
 
-    with caplog.at_level(logging.WARNING), pytest.raises(RuntimeError, match="audio segment #1: transcription failed") as exc_info:
+    with caplog.at_level(logging.WARNING), pytest.raises(
+        RuntimeError,
+        match="audio segment #1: transcription failed",
+    ) as exc_info:
         process_input_module.process_audio_segments(
-            input_audio,
+            FakeInputAudio(),
             [(0, 2000)],
             "en",
-            "fake-model",
-            f"{tmp_path}{os.sep}result_{{}}.json",
+            transcriber,
         )
 
-    assert isinstance(exc_info.value.__cause__, RuntimeError)
-    assert str(exc_info.value.__cause__) == "transcription failed"
+    assert exc_info.value.__cause__ is transcription_error
     assert "Could not remove temporary audio segment file" in caplog.text
     assert "file is locked" in caplog.text
 
 
-def test_process_audio_segments_cleans_partial_json_when_write_fails(tmp_path, monkeypatch):
+def test_process_audio_segments_rejects_noncanonical_transcriber_results(tmp_path, monkeypatch):
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
+    transcriber = FakeTranscriber([{"segments": []}])
 
-    input_audio = FakeInputAudio()
-
-    monkeypatch.setattr(process_input_module.whisper, "load_audio", lambda file_path: file_path)
-    monkeypatch.setattr(
-        process_input_module.whisper,
-        "transcribe",
-        lambda model, audio, language=None: {"segments": [{"start": 0.0, "end": 1.0, "text": "hello"}]},
-    )
-
-    def fake_json_dump(result, file, ensure_ascii=False, indent=None):
-        file.write('{"segments": [')
-        raise OSError("disk full")
-
-    monkeypatch.setattr(process_input_module.json, "dump", fake_json_dump)
-
-    with pytest.raises(OSError, match="disk full"):
+    with pytest.raises(
+        RuntimeError,
+        match="invalid result for audio segment #1; expected TranscriptionRun",
+    ):
         process_input_module.process_audio_segments(
-            input_audio,
+            FakeInputAudio(),
             [(0, 2000)],
             "en",
-            "fake-model",
-            f"{tmp_path}{os.sep}result_{{}}.json",
+            transcriber,
         )
 
-    assert not (tmp_path / "result_000000_000002.json").exists()
     assert not (tmp_path / "temp_segment_1.wav").exists()
 
 
 def test_process_audio_segments_cleans_partial_temp_file_when_export_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
+    transcriber = FakeTranscriber([make_chunk_run(language="en")])
 
     with pytest.raises(OSError, match="export failed"):
         process_input_module.process_audio_segments(
             FailingExportInputAudio(),
             [(0, 2000)],
             "en",
-            "fake-model",
-            f"{tmp_path}{os.sep}result_{{}}.json",
+            transcriber,
         )
 
+    assert transcriber.calls == []
     assert not (tmp_path / "temp_segment_1.wav").exists()
-    assert not (tmp_path / "result_000000_000002.json").exists()

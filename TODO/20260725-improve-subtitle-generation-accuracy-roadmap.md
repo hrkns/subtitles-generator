@@ -4,9 +4,9 @@ Date: 2026-07-25
 
 Status: Active
 
-Current step: `ACC-01`
+Current step: `ACC-02`
 
-Last updated: 2026-07-25
+Last updated: 2026-07-29
 
 Application baseline: `0.1.1`
 
@@ -149,14 +149,14 @@ Until a later PR explicitly changes a default after benchmark evidence:
 
 | Measure | Use | Baseline | Promotion rule |
 | --- | --- | --- | --- |
-| Manual editing minutes per media hour | Primary product outcome | Pending `ACC-01` | Lower is better. |
-| Normalized generated-to-final text edit distance | Overall correction effort | Pending `ACC-01` | Lower is better. |
-| WER and CER on approved verbatim references | Recognition accuracy | Pending `ACC-01` | Must not regress outside an agreed tolerance. |
-| Proper-name and glossary-term accuracy | Domain terminology | Pending `ACC-01` | Must improve for terminology-focused changes. |
-| Insertions/hallucinations on silence | Recognition reliability | Pending `ACC-01` | Must not regress. |
-| Cue-boundary and timestamp error | Timing quality | Pending `ACC-01` | Must not regress for timing changes. |
-| Subtitle-format violations | Cue readability and validity | Pending `ACC-01` | Must decrease for formatter changes. |
-| Generation failure rate and actionable errors | Runtime reliability | Pending `ACC-01` | Must not regress. |
+| Manual editing minutes per media hour | Primary product outcome | Pending approved evaluation corpus | Lower is better. |
+| Normalized generated-to-final text edit distance | Overall correction effort | Pending approved evaluation corpus | Lower is better. |
+| WER and CER on approved verbatim references | Recognition accuracy | Pending approved evaluation corpus | Must not regress outside an agreed tolerance. |
+| Proper-name and glossary-term accuracy | Domain terminology | Pending approved evaluation corpus | Must improve for terminology-focused changes. |
+| Insertions/hallucinations on silence | Recognition reliability | Pending approved evaluation corpus | Must not regress. |
+| Cue-boundary and timestamp error | Timing quality | Pending approved evaluation corpus | Must not regress for timing changes. |
+| Subtitle-format violations | Cue readability and validity | Pending approved evaluation corpus | Must decrease for formatter changes. |
+| Generation failure rate and actionable errors | Runtime reliability | Pending approved evaluation corpus | Must not regress. |
 
 WER and CER are meaningful only when the reference is an approved verbatim transcript. Display-oriented final subtitles should instead be evaluated with correction effort and subtitle-aware text/timing/segmentation measures.
 
@@ -262,8 +262,8 @@ Every roadmap PR must satisfy all applicable requirements below:
 
 | ID | Outcome | Status | Depends on | Default rollout | GitHub PR | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
-| `ACC-01` | Accuracy baseline, reliable success/failure reporting, and explicit/automatic language selection | `In progress` | None | Existing defaults retained | Pending | 184 automated tests passed; approved corpus pending |
-| `ACC-02` | Canonical transcriber contract and selectable built-in models in the CLI | `Planned` | `ACC-01` | `tiny` remains default | Pending | Pending |
+| `ACC-01` | Accuracy baseline, reliable success/failure reporting, and explicit/automatic language selection | `Complete` | None | Existing defaults retained | [#13](https://github.com/hrkns/subtitles-generator/pull/13) | 184 automated tests passed; approved corpus pending |
+| `ACC-02` | Canonical transcriber contract and selectable built-in models in the CLI | `In progress` | `ACC-01` | `tiny` remains default | Pending | 216 deterministic tests passed; cached `tiny`/CPU smoke passed |
 | `ACC-03` | Versioned model profiles and GUI parity | `Planned` | `ACC-02` | Existing GUI profile migrates to `tiny`/English | Pending | Pending |
 | `ACC-04` | Durable, reproducible, and deletable generation-run artifacts | `Planned` | `ACC-02`, `ACC-03` | Retention opt-in | Pending | Pending |
 | `ACC-05` | Trusted local and Hugging Face Whisper-compatible model sources | `Planned` | `ACC-03`, `ACC-04` | Custom sources opt-in | Pending | Pending |
@@ -281,7 +281,7 @@ Every roadmap PR must satisfy all applicable requirements below:
 
 ### ACC-01 - Establish Accuracy Baseline, Language Control, and Reliable Outcomes
 
-Status: `In progress`
+Status: `Complete`
 
 Depends on: None
 
@@ -330,15 +330,15 @@ Users can explicitly select a transcription language or choose automatic languag
 
 #### Completion Record
 
-- GitHub PR: Pending
-- Completed: Pending merge
+- GitHub PR: [#13](https://github.com/hrkns/subtitles-generator/pull/13)
+- Completed: 2026-07-29
 - Test evidence: `python -m pytest -q -p no:cacheprovider` - 184 passed; deterministic repeated-report, language-routing, non-zero failure, GUI-state, silence, and golden-output cases are covered.
 - Benchmark evidence: The evaluation command is implemented and exercised with deterministic synthetic fixtures. No approved private evaluation corpus is available in the repository, so baseline values remain pending.
-- Notes: Local implementation is ready for PR review. Omitted language remains English, `tiny` remains the model default, and the default SRT golden output is unchanged. Real-media `en`/`auto` smoke runs remain pending on an approved local sample. Per the status rules, keep `ACC-01` In progress and `ACC-02` Planned until this implementation PR merges.
+- Notes: Merged in `1ef2337`. Omitted language remains English, `tiny` remains the model default, and the default SRT golden output is unchanged. Real-media `en`/`auto` smoke runs and corpus baselines remain pending on an approved local sample.
 
 ### ACC-02 - Introduce the Transcriber Contract and Built-In Model Selection
 
-Status: `Planned`
+Status: `In progress`
 
 Depends on: `ACC-01`
 
@@ -386,10 +386,14 @@ CLI users can choose a built-in Whisper model appropriate to their accuracy, spe
 #### Completion Record
 
 - GitHub PR: Pending
-- Completed: Pending
-- Test evidence: Pending
-- Benchmark evidence: Pending
-- Notes: Pending
+- Completed: Pending merge
+- Implementation summary: Added canonical transcription run, segment, and word contracts; a reusable `Transcriber` boundary and `WhisperTimestampedTranscriber` adapter; dynamic built-in model validation; explicit device selection; one-model-per-run reuse; and canonical-only SRT generation.
+- Test evidence: `python -m pytest` - 216 passed and one opt-in smoke skipped; contract serialization, dynamic model discovery, model reuse, device routing, no-fallback failures, canonical SRT generation, and existing cleaning/checkpoint/segment/merge paths are covered.
+- Integration verification: `SUBTITLES_RUN_WHISPER_SMOKE=1 python -m pytest tests/test_whisper_smoke.py -q -p no:cacheprovider` - one passed with the validated cached `tiny` model on CPU, provider-version and checkpoint-checksum validation, and network access blocked. `python main.py --help` exited successfully and exposed `--model` and `--device`; invalid model and unavailable CUDA requests exited non-zero before media preprocessing.
+- Benchmark evidence: The ACC-01 default SRT golden output remains unchanged. A comparative `tiny` versus larger-model accuracy benchmark remains pending because no approved evaluation corpus or target benchmark hardware is available.
+- Migrations or default changes: No configuration migration is required. `tiny`, `auto` device selection, and omitted-language English behavior remain the defaults. `whisper-timestamped==1.15.9` and `openai-whisper==20250625` are pinned.
+- Known limitations: Selection is CLI-only and limited to built-in models. GUI parity is deferred to `ACC-03`; local and Hugging Face models remain deferred to `ACC-05`. The cached smoke uses silence, so it validates real loading, inference, and contract normalization but not non-empty speech recognition accuracy.
+- Notes: Local implementation is ready for PR review. Per the status rules, keep `ACC-02` In progress and `ACC-03` Planned until this implementation PR merges.
 
 ### ACC-03 - Add Versioned Model Profiles and GUI Parity
 
