@@ -910,6 +910,12 @@ def test_build_default_output_path_uses_input_directory_language_and_timestamp()
     ) == gui.os.path.join("/tmp/media", "en_1784131892852.srt")
 
 
+def test_default_output_warning_describes_selected_language_filename():
+    assert "<selected-language>_<timestamp>.srt" in gui.DEFAULT_OUTPUT_WARNING
+    assert "based on the selected transcription language" in gui.DEFAULT_OUTPUT_WARNING
+    assert "en_<timestamp>.srt" not in gui.DEFAULT_OUTPUT_WARNING
+
+
 def test_run_script_uses_and_announces_default_output_when_none_is_selected(monkeypatch):
     widget, _updates = create_widget(monkeypatch)
     widget.selectedFile = "/tmp/media/input.mp3"

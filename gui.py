@@ -51,7 +51,8 @@ COMMON_BUILT_IN_MODELS = (
 )
 DEFAULT_OUTPUT_WARNING = (
     "Warning: No output file selected. A default file named "
-    f"{DEFAULT_AUDIO_LANGUAGE}_<timestamp>.srt will be generated in the same folder as the input file."
+    "<selected-language>_<timestamp>.srt will be generated in the same folder "
+    "as the input file, based on the selected transcription language."
 )
 
 
