@@ -613,6 +613,41 @@ def test_missing_saved_profile_retains_compatibility_defaults(
     assert transcription_run.decoding_settings == {"requested_language": "en"}
 
 
+def test_invalid_app_config_uses_compatibility_defaults_without_overwriting_file(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    config_path = tmp_path / ".app-config.json"
+    original_config = "{broken"
+    config_path.write_text(original_config, encoding="utf-8")
+    calls = install_successful_profile_pipeline(tmp_path, monkeypatch)
+
+    with caplog.at_level(logging.WARNING):
+        transcription_run = process_input_module.process_input(
+            SimpleNamespace(
+                input="input.mp3",
+                checkpoints=None,
+                segments=None,
+                language=None,
+                model=None,
+                device=None,
+                cleaning_mode=None,
+            )
+        )
+
+    assert calls["prepare_transcription_audio"] == ("input.mp3", "off", True)
+    assert calls["process_audio_segments"][2] == "en"
+    assert calls["process_audio_segments"][3].model_spec == ModelSpec(
+        name="tiny",
+        device="auto",
+    )
+    assert transcription_run.model_spec == ModelSpec(name="tiny", device="auto")
+    assert "using the compatibility profile" in caplog.text
+    assert "was not modified" in caplog.text
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+
 @pytest.mark.parametrize(
     ("saved_profile", "error_message", "adapter_error"),
     [

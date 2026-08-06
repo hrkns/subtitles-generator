@@ -181,7 +181,7 @@ python main.py -i /path/to/audio.mp3 --cleaning-mode off
 
 ## Transcription Profiles and Readiness
 
-Application configuration now uses schema version 1. Existing unversioned `.app-config.json` files are migrated in memory without changing their declared path or cleaning settings, and receive a preferred transcription profile equivalent to the compatibility profile. Malformed files and unsupported future schema/profile versions are reported and are not overwritten by preference saves.
+Application configuration now uses schema version 1. Existing unversioned `.app-config.json` files are migrated in memory without changing their declared path or cleaning settings, and receive a preferred transcription profile equivalent to the compatibility profile. Malformed files and unsupported future schema/profile versions are reported and are not overwritten by preference saves. The CLI and GUI can continue the current run with compatibility defaults while leaving the invalid file untouched.
 
 ```json
 {

@@ -607,7 +607,17 @@ def process_input(args):
     if checkpoints and segments:
         raise ValueError("Cannot specify both checkpoints and segments simultaneously.")
 
-    app_config = load_app_config()
+    app_config_loaded = True
+    try:
+        app_config = load_app_config()
+    except Exception as error:
+        app_config_loaded = False
+        app_config = {}
+        logging.warning(
+            "Could not load application configuration; using the compatibility "
+            "profile for this run. The existing "
+            f"configuration file was not modified. Error: {error}"
+        )
     effective_profile = resolve_transcription_profile(
         saved_profile=app_config.get("preferred_transcription_profile"),
         model=getattr(args, "model", None),
@@ -631,7 +641,12 @@ def process_input(args):
     )
 
     explicit_cleaning_mode = getattr(args, "cleaning_mode", None)
-    cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
+    if explicit_cleaning_mode is None and not app_config_loaded:
+        # Avoid immediately re-reading the same invalid config through the
+        # saved-cleaning-mode compatibility wrapper.
+        cleaning_mode = DEFAULT_CLEANING_MODE
+    else:
+        cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
 
     # Create the temporary directory if it doesn't exist
     if not os.path.exists(TMP_DIR):
