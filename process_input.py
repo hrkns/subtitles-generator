@@ -1,3 +1,4 @@
+from copy import deepcopy
 import datetime
 import importlib
 import logging
@@ -9,6 +10,7 @@ import whisper_timestamped as whisper
 from pydub import AudioSegment, effects as audio_effects
 from config import AUDIO_CACHE_DIR, TMP_DIR
 from modules import (
+    APP_CONFIG_DEFAULTS,
     AUTO_TRANSCRIPTION_LANGUAGE,
     DEFAULT_TRANSCRIPTION_LANGUAGE,
     ModelSpec,
@@ -227,9 +229,27 @@ def persist_default_cleaning_mode(cleaning_mode, already_resolved=False):
     logging.info(f"Saved default cleaning mode '{resolved_mode}'.")
     return resolved_mode
 
+def load_cleaning_strategy_settings(settings_key):
+    """Load one cleaning strategy or safely use its declared defaults."""
+
+    default_settings = APP_CONFIG_DEFAULTS[settings_key]
+    try:
+        persisted_settings = load_cleaning_settings()
+    except ValueError as error:
+        logging.warning(
+            "Could not load application configuration while resolving cleaning "
+            f"settings; using built-in {settings_key} defaults for this run. "
+            f"The existing configuration file was not modified. Error: {error}"
+        )
+        return deepcopy(default_settings)
+
+    return deepcopy(persisted_settings.get(settings_key, default_settings))
+
 def apply_basic_audio_cleaning(input_audio, output_path, output_format=WORKING_AUDIO_FORMAT, strategy_settings=None):
     if strategy_settings is None:
-        strategy_settings = load_cleaning_settings().get("basic_strategy_settings", {})
+        strategy_settings = load_cleaning_strategy_settings(
+            "basic_strategy_settings"
+        )
 
     logging.info("Applying basic audio cleaning...")
     cleaned_audio = input_audio
@@ -270,7 +290,9 @@ def load_speechbrain_enhancer(strategy_settings=None):
         ) from e
 
     if strategy_settings is None:
-        strategy_settings = load_cleaning_settings().get("speechbrain_strategy_settings", {})
+        strategy_settings = load_cleaning_strategy_settings(
+            "speechbrain_strategy_settings"
+        )
 
     model_source = strategy_settings.get("model_source") or SPEECHBRAIN_MODEL_SOURCE
     savedir = os.path.join(AUDIO_CACHE_DIR, SPEECHBRAIN_MODEL_CACHE_DIRNAME)
@@ -295,9 +317,12 @@ def load_speechbrain_enhancer(strategy_settings=None):
             f"and the cache directory is writable. Original error: {e}"
         ) from e
 
-def apply_speechbrain_audio_cleaning(input_path, output_path):
+def apply_speechbrain_audio_cleaning(input_path, output_path, strategy_settings=None):
     logging.info("Applying SpeechBrain audio cleaning...")
-    enhancer = load_speechbrain_enhancer()
+    if strategy_settings is None:
+        enhancer = load_speechbrain_enhancer()
+    else:
+        enhancer = load_speechbrain_enhancer(strategy_settings=strategy_settings)
 
     try:
         enhancer.enhance_file(input_path, output_path)
@@ -310,7 +335,13 @@ def apply_speechbrain_audio_cleaning(input_path, output_path):
     logging.info(f"SpeechBrain cleaned audio saved to {output_path}")
     return output_path
 
-def apply_audio_cleaning(working_audio_path, cleaning_mode=None, working_audio=None, already_resolved=False):
+def apply_audio_cleaning(
+    working_audio_path,
+    cleaning_mode=None,
+    working_audio=None,
+    already_resolved=False,
+    strategy_settings=None,
+):
     resolved_mode = validate_cleaning_mode(cleaning_mode) if already_resolved else resolve_cleaning_mode(cleaning_mode)
 
     if resolved_mode == DEFAULT_CLEANING_MODE:
@@ -325,15 +356,47 @@ def apply_audio_cleaning(working_audio_path, cleaning_mode=None, working_audio=N
         source_audio = working_audio
         if source_audio is None:
             source_audio = validate_audio_file(working_audio_path)
-        apply_basic_audio_cleaning(source_audio, cleaned_audio_path)
+        if strategy_settings is None:
+            apply_basic_audio_cleaning(source_audio, cleaned_audio_path)
+        else:
+            apply_basic_audio_cleaning(
+                source_audio,
+                cleaned_audio_path,
+                strategy_settings=strategy_settings,
+            )
     elif resolved_mode == "speechbrain":
-        apply_speechbrain_audio_cleaning(working_audio_path, cleaned_audio_path)
+        if strategy_settings is None:
+            apply_speechbrain_audio_cleaning(working_audio_path, cleaned_audio_path)
+        else:
+            apply_speechbrain_audio_cleaning(
+                working_audio_path,
+                cleaned_audio_path,
+                strategy_settings=strategy_settings,
+            )
 
     return cleaned_audio_path, validate_audio_file(cleaned_audio_path)
 
-def prepare_transcription_audio(input_path, cleaning_mode=None, already_resolved=False):
+def prepare_transcription_audio(
+    input_path,
+    cleaning_mode=None,
+    already_resolved=False,
+    strategy_settings=None,
+):
     working_audio_path, working_audio = prepare_working_audio(input_path)
-    return apply_audio_cleaning(working_audio_path, cleaning_mode, working_audio, already_resolved=already_resolved)
+    if strategy_settings is None:
+        return apply_audio_cleaning(
+            working_audio_path,
+            cleaning_mode,
+            working_audio,
+            already_resolved=already_resolved,
+        )
+    return apply_audio_cleaning(
+        working_audio_path,
+        cleaning_mode,
+        working_audio,
+        already_resolved=already_resolved,
+        strategy_settings=strategy_settings,
+    )
 
 def parse_segments(segments_str, total_duration_ms):
     segments = []
@@ -612,7 +675,7 @@ def process_input(args):
         app_config = load_app_config()
     except ValueError as error:
         app_config_loaded = False
-        app_config = {}
+        app_config = deepcopy(APP_CONFIG_DEFAULTS)
         logging.warning(
             "Could not load application configuration; using the compatibility "
             "profile for this run. The existing "
@@ -652,8 +715,29 @@ def process_input(args):
     if not os.path.exists(TMP_DIR):
         os.makedirs(TMP_DIR)
 
-    # Prepare the normalized and optionally cleaned working audio used by transcription.
-    transcription_audio_path, input_audio = prepare_transcription_audio(input_path, cleaning_mode, already_resolved=True)
+    # Prepare the normalized and optionally cleaned working audio used by
+    # transcription. If the config could not be read, pass an in-memory copy
+    # of the declared strategy defaults so no cleaning path re-opens the bad
+    # file.
+    cleaning_strategy_settings = None
+    if not app_config_loaded and cleaning_mode == "basic":
+        cleaning_strategy_settings = app_config["basic_strategy_settings"]
+    elif not app_config_loaded and cleaning_mode == "speechbrain":
+        cleaning_strategy_settings = app_config["speechbrain_strategy_settings"]
+
+    if cleaning_strategy_settings is None:
+        transcription_audio_path, input_audio = prepare_transcription_audio(
+            input_path,
+            cleaning_mode,
+            already_resolved=True,
+        )
+    else:
+        transcription_audio_path, input_audio = prepare_transcription_audio(
+            input_path,
+            cleaning_mode,
+            already_resolved=True,
+            strategy_settings=cleaning_strategy_settings,
+        )
     logging.info(f"Prepared transcription audio at {transcription_audio_path} using cleaning mode '{cleaning_mode}'.")
 
     if getattr(args, "save_cleaning_mode", False) and explicit_cleaning_mode is not None:

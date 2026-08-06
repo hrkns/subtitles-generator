@@ -48,12 +48,18 @@ def install_successful_profile_pipeline(tmp_path, monkeypatch, *, detected_langu
     fake_audio = FakeAudio(12000)
     calls = {}
 
-    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+    def fake_prepare_transcription_audio(
+        input_path,
+        cleaning_mode,
+        already_resolved=False,
+        strategy_settings=None,
+    ):
         calls["prepare_transcription_audio"] = (
             input_path,
             cleaning_mode,
             already_resolved,
         )
+        calls["cleaning_strategy_settings"] = strategy_settings
         return (
             os.path.join(
                 process_input_module.TMP_DIR,
@@ -645,6 +651,47 @@ def test_invalid_app_config_uses_compatibility_defaults_without_overwriting_file
     assert transcription_run.model_spec == ModelSpec(name="tiny", device="auto")
     assert "using the compatibility profile" in caplog.text
     assert "was not modified" in caplog.text
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+
+@pytest.mark.parametrize(
+    ("cleaning_mode", "settings_key"),
+    [
+        ("basic", "basic_strategy_settings"),
+        ("speechbrain", "speechbrain_strategy_settings"),
+    ],
+)
+def test_invalid_app_config_passes_built_in_settings_to_explicit_cleaning_mode(
+    tmp_path,
+    monkeypatch,
+    cleaning_mode,
+    settings_key,
+):
+    config_path = tmp_path / ".app-config.json"
+    original_config = "{broken"
+    config_path.write_text(original_config, encoding="utf-8")
+    calls = install_successful_profile_pipeline(tmp_path, monkeypatch)
+
+    process_input_module.process_input(
+        SimpleNamespace(
+            input="input.mp3",
+            checkpoints=None,
+            segments=None,
+            language=None,
+            model=None,
+            device=None,
+            cleaning_mode=cleaning_mode,
+        )
+    )
+
+    assert calls["prepare_transcription_audio"] == (
+        "input.mp3",
+        cleaning_mode,
+        True,
+    )
+    assert calls["cleaning_strategy_settings"] == modules.APP_CONFIG_DEFAULTS[
+        settings_key
+    ]
     assert config_path.read_text(encoding="utf-8") == original_config
 
 
