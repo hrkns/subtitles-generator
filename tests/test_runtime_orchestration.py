@@ -648,6 +648,34 @@ def test_invalid_app_config_uses_compatibility_defaults_without_overwriting_file
     assert config_path.read_text(encoding="utf-8") == original_config
 
 
+def test_unexpected_app_config_load_error_fails_fast(monkeypatch):
+    monkeypatch.setattr(
+        process_input_module,
+        "load_app_config",
+        lambda: (_ for _ in ()).throw(RuntimeError("unexpected config loader bug")),
+    )
+    monkeypatch.setattr(
+        process_input_module,
+        "prepare_transcription_audio",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("media preprocessing must not start")
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="unexpected config loader bug"):
+        process_input_module.process_input(
+            SimpleNamespace(
+                input="input.mp3",
+                checkpoints=None,
+                segments=None,
+                language=None,
+                model=None,
+                device=None,
+                cleaning_mode=None,
+            )
+        )
+
+
 @pytest.mark.parametrize(
     ("saved_profile", "error_message", "adapter_error"),
     [

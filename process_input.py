@@ -610,7 +610,7 @@ def process_input(args):
     app_config_loaded = True
     try:
         app_config = load_app_config()
-    except Exception as error:
+    except ValueError as error:
         app_config_loaded = False
         app_config = {}
         logging.warning(
