@@ -1,6 +1,7 @@
 import argparse
 
 from transcription import SUPPORTED_DEVICE_OPTIONS
+from transcription_profiles import TranscriptionProfile, TranscriptionProfileError
 
 
 def language_argument(value):
@@ -22,6 +23,13 @@ def device_argument(value):
   if not normalized_value:
     raise argparse.ArgumentTypeError("Device must be auto, cpu, cuda, or mps.")
   return normalized_value
+
+
+def transcription_profile_argument(value):
+  try:
+    return TranscriptionProfile.from_json(value)
+  except TranscriptionProfileError as error:
+    raise argparse.ArgumentTypeError(str(error)) from error
 
 
 def execution_args():
@@ -49,11 +57,24 @@ def execution_args():
     choices=SUPPORTED_DEVICE_OPTIONS,
     help="Inference device for this run: auto, cpu, cuda, or mps. Overrides the saved profile (compatibility default: auto).",
   )
+  parser.add_argument(
+    '--transcription-profile-json',
+    dest='transcription_profile',
+    type=transcription_profile_argument,
+    metavar='PROFILE_JSON',
+    help="Complete versioned transcription profile for this run. Replaces the saved profile and cannot be combined with --language, --model, or --device.",
+  )
   parser.add_argument('--cleaning-mode', type=str, choices=['off', 'basic', 'speechbrain'], help="Optional audio cleaning mode to apply before transcription.")
   parser.add_argument('--save-cleaning-mode', action='store_true', help="Persist the provided --cleaning-mode value as the new default for future runs.")
   parser.add_argument('-o', '--output', type=str, help="Output SRT file path (if no name is given and only a path, then a default name will be used). If not provided at all, then the output location will be the same one as the input.")
   parser.add_argument('-m', '--merge', action='store_true', help='If defined, it includes the new generated subtitles into the existing SRT file defined in the output parameter (if provided).')
   args = parser.parse_args()
+  if args.transcription_profile is not None and any(
+    value is not None for value in (args.language, args.model, args.device)
+  ):
+    parser.error(
+      "--transcription-profile-json cannot be combined with --language, --model, or --device."
+    )
   if args.save_cleaning_mode and not args.cleaning_mode:
     parser.error("--save-cleaning-mode requires --cleaning-mode.")
   return args

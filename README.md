@@ -90,6 +90,8 @@ The application can also be initiated with specific parameters detailed below:
 
 - `--device`: The inference device: `auto`, `cpu`, `cuda`, or `mps`. An explicit value overrides the saved preferred profile. Explicit `cuda` or `mps` requests are capability-checked before preprocessing and fail without falling back when unavailable.
 
+- `--transcription-profile-json`: A complete versioned transcription profile serialized as JSON for the current run. It replaces the saved preferred profile, including `option_groups`, and cannot be combined with `--language`, `--model`, or `--device`. The GUI uses this boundary so readiness and generation receive exactly the same profile.
+
 - `--cleaning-mode`: Optional preprocessing mode to apply once to the normalized working audio before segmentation and transcription. Supported values are `off`, `basic`, and `speechbrain`.
   - `off` keeps the normalized working WAV unchanged.
   - `basic` uses the built-in lightweight cleanup chain and does not require extra model downloads.
@@ -193,13 +195,14 @@ Application configuration now uses schema version 1. Existing unversioned `.app-
 }
 ```
 
-Effective transcription settings are resolved field by field in this order:
+Effective transcription settings are resolved in this order:
 
-1. explicit CLI flags or the visible GUI values for the current run
-2. the saved preferred transcription profile
-3. the built-in compatibility profile (`tiny`, `auto`, and English)
+1. a complete `--transcription-profile-json` supplied for the run; the GUI always uses this form
+2. otherwise, explicit scalar CLI flags, resolved field by field over the saved preferred profile
+3. the saved preferred transcription profile
+4. the built-in compatibility profile (`tiny`, `auto`, English, and empty `option_groups`)
 
-Unsaved GUI edits affect only the current generation. Selecting `Compatibility` immediately restores the previous `tiny`/English behavior; selecting `Preferred` reloads the saved values. The save-profile checkbox persists all visible transcription fields only after readiness validation succeeds.
+Unsaved GUI edits affect only the current generation. Selecting `Compatibility` materializes the complete compatibility profile and clears inherited `option_groups` for that run; selecting `Preferred` reloads and materializes the complete saved profile. The save-profile checkbox persists all visible transcription fields only after readiness validation succeeds.
 
 GUI readiness runs on a worker thread, with the Whisper provider probe isolated in a non-Qt child process for runtime compatibility. It never calls model loading or transcription. The probe checks dynamic built-in model availability, language validity, and explicit device support, then reports whether the provider's expected model file is already cached. If weights are not cached, the explicit `Generate Subtitles` action may allow Whisper to download them when generation actually begins; merely opening the GUI, changing a selector, or running readiness does not download a model. Cancellation and window close terminate an active readiness probe before generation can launch.
 

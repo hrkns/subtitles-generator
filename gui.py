@@ -635,12 +635,8 @@ class SubtitlesGeneratorGUI(QWidget):
             "30s",
             "--cleaning-mode",
             self.cleaningModeComboBox.currentText(),
-            "--language",
-            effective_profile.language,
-            "--model",
-            effective_profile.model,
-            "--device",
-            effective_profile.device,
+            "--transcription-profile-json",
+            effective_profile.to_json(),
         ]
 
         return command

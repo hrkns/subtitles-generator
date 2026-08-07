@@ -468,43 +468,91 @@ def test_build_command_uses_current_controls_as_one_run_overrides(monkeypatch):
     widget.languageComboBox.setCurrentText("es")
 
     command = widget.build_command()
+    run_profile = gui.TranscriptionProfile.from_json(
+        command[command.index("--transcription-profile-json") + 1]
+    )
 
-    assert command[command.index("--language") + 1] == "es"
-    assert command[command.index("--model") + 1] == "small"
-    assert command[command.index("--device") + 1] == "cpu"
+    assert run_profile.to_dict() == {
+        **COMPATIBILITY_PROFILE,
+        "model": "small",
+        "device": "cpu",
+        "language": "es",
+    }
+    assert "--language" not in command
+    assert "--model" not in command
+    assert "--device" not in command
     assert widget.preferredTranscriptionProfile.to_dict() == COMPATIBILITY_PROFILE
 
 
-def test_gui_command_round_trips_through_cli_profile_normalization(monkeypatch):
+def test_compatibility_gui_command_round_trips_without_saved_option_groups(
+    monkeypatch,
+):
     from execution_args import execution_args
-    from transcription_profiles import resolve_transcription_profile
+    from process_input import resolve_run_transcription_profile
 
-    widget, _updates = create_widget(
+    saved_profile = {
+        **COMPATIBILITY_PROFILE,
+        "model": "small",
+        "device": "cpu",
+        "language": "es",
+        "option_groups": {"decoding": {"initial_prompt": "Aloy"}},
+    }
+    widget, updates = create_widget(
         monkeypatch,
-        {
-            "preferred_transcription_profile": {
-                **COMPATIBILITY_PROFILE,
-                "model": " SMALL ",
-                "device": " CPU ",
-                "language": " Spanish ",
-            }
-        },
+        {"preferred_transcription_profile": saved_profile},
     )
     widget.selectedFile = "/tmp/input.mp3"
     widget.outputPath = "/tmp/output.srt"
+    widget.transcriptionProfileComboBox.setCurrentText(
+        gui.COMPATIBILITY_PROFILE_LABEL
+    )
+
     command = widget.build_command()
     monkeypatch.setattr(gui.sys, "argv", command[1:])
 
     parsed_args = execution_args()
-    parsed_profile = resolve_transcription_profile(
-        model=parsed_args.model,
-        device=parsed_args.device,
-        language=parsed_args.language,
+    resolved_profile = resolve_run_transcription_profile(
+        {"preferred_transcription_profile": saved_profile},
+        parsed_args,
     )
 
-    assert parsed_profile.model == "small"
-    assert parsed_profile.device == "cpu"
-    assert parsed_profile.language == "spanish"
+    assert resolved_profile.to_dict() == COMPATIBILITY_PROFILE
+    assert parsed_args.transcription_profile.to_dict() == COMPATIBILITY_PROFILE
+    assert "--language" not in command
+    assert "--model" not in command
+    assert "--device" not in command
+    assert widget.preferredTranscriptionProfile.to_dict() == saved_profile
+    assert not any("preferred_transcription_profile" in update for update in updates)
+
+
+def test_preferred_gui_command_materializes_all_option_groups(monkeypatch):
+    from execution_args import execution_args
+
+    saved_profile = {
+        **COMPATIBILITY_PROFILE,
+        "model": "small",
+        "device": "cpu",
+        "language": "es",
+        "option_groups": {
+            "decoding": {
+                "initial_prompt": "Aloy",
+                "temperatures": [0, 0.2],
+            }
+        },
+    }
+    widget, _updates = create_widget(
+        monkeypatch,
+        {"preferred_transcription_profile": saved_profile},
+    )
+    widget.selectedFile = "/tmp/input.mp3"
+    widget.outputPath = "/tmp/output.srt"
+
+    command = widget.build_command()
+    monkeypatch.setattr(gui.sys, "argv", command[1:])
+
+    parsed_args = execution_args()
+
+    assert parsed_args.transcription_profile.to_dict() == saved_profile
 
 
 def test_model_resource_guidance_does_not_claim_selection_downloads_assets(monkeypatch):
@@ -769,9 +817,15 @@ def test_unchecked_one_run_overrides_do_not_replace_preferred_profile(monkeypatc
 
     assert not any("preferred_transcription_profile" in update for update in updates)
     command = widget.worker.command
-    assert command[command.index("--model") + 1] == "small"
-    assert command[command.index("--device") + 1] == "cpu"
-    assert command[command.index("--language") + 1] == "es"
+    run_profile = gui.TranscriptionProfile.from_json(
+        command[command.index("--transcription-profile-json") + 1]
+    )
+    assert run_profile.to_dict() == {
+        **COMPATIBILITY_PROFILE,
+        "model": "small",
+        "device": "cpu",
+        "language": "es",
+    }
 
 
 def test_default_output_path_reflects_one_run_language(monkeypatch):
@@ -827,12 +881,8 @@ def test_build_command_uses_preselected_saved_cleaning_mode(monkeypatch):
         "30s",
         "--cleaning-mode",
         "basic",
-        "--language",
-        "en",
-        "--model",
-        "tiny",
-        "--device",
-        "auto",
+        "--transcription-profile-json",
+        gui.compatibility_transcription_profile().to_json(),
     ]
 
 
@@ -1011,12 +1061,8 @@ def test_run_script_starts_worker_and_disables_controls(monkeypatch):
         "30s",
         "--cleaning-mode",
         "basic",
-        "--language",
-        "en",
-        "--model",
-        "tiny",
-        "--device",
-        "auto",
+        "--transcription-profile-json",
+        gui.compatibility_transcription_profile().to_json(),
     ]
     assert created["worker"].thread is created["thread"]
     assert created["thread"].started_called is True
@@ -1152,12 +1198,8 @@ def test_run_script_validates_speechbrain_then_starts_worker(monkeypatch):
         "30s",
         "--cleaning-mode",
         "speechbrain",
-        "--language",
-        "en",
-        "--model",
-        "tiny",
-        "--device",
-        "auto",
+        "--transcription-profile-json",
+        gui.compatibility_transcription_profile().to_json(),
     ]
     assert created["validation_calls"] == 1
     assert created["worker"].thread is created["threads"][2]

@@ -145,6 +145,7 @@ def test_execution_args_parses_runtime_flags(monkeypatch):
     assert args.language == "es"
     assert args.model == "small"
     assert args.device == "cpu"
+    assert args.transcription_profile is None
     assert args.merge is True
     assert args.version is False
 
@@ -159,7 +160,96 @@ def test_execution_args_parses_version_flag(monkeypatch):
     assert args.save_cleaning_mode is False
     assert args.model is None
     assert args.device is None
+    assert args.transcription_profile is None
     assert args.input is None
+
+
+def test_execution_args_parses_complete_transcription_profile_json(monkeypatch):
+    profile = TranscriptionProfile(
+        model="small",
+        device="cpu",
+        language="es",
+        option_groups={
+            "decoding": {
+                "initial_prompt": "Aloy",
+                "temperatures": [0, 0.2],
+            }
+        },
+    )
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "main.py",
+            "--input",
+            "input.mp3",
+            "--transcription-profile-json",
+            profile.to_json(),
+        ],
+    )
+
+    args = execution_args()
+
+    assert args.transcription_profile == profile
+    assert args.language is None
+    assert args.model is None
+    assert args.device is None
+
+
+def test_execution_args_rejects_malformed_transcription_profile_json(
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "main.py",
+            "--input",
+            "input.mp3",
+            "--transcription-profile-json",
+            "{broken",
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        execution_args()
+
+    assert "Could not parse transcription profile JSON" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("flag", "value"),
+    [
+        ("--language", "es"),
+        ("--model", "small"),
+        ("--device", "cpu"),
+    ],
+)
+def test_execution_args_rejects_profile_json_combined_with_scalar_profile_flags(
+    monkeypatch,
+    capsys,
+    flag,
+    value,
+):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "main.py",
+            "--input",
+            "input.mp3",
+            "--transcription-profile-json",
+            TranscriptionProfile().to_json(),
+            flag,
+            value,
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        execution_args()
+
+    assert (
+        "--transcription-profile-json cannot be combined with --language, --model, or --device."
+        in capsys.readouterr().err
+    )
 
 
 def test_execution_args_accepts_automatic_language_detection(monkeypatch):
@@ -506,6 +596,59 @@ def test_process_input_passes_selected_model_and_device_to_transcriber(
     assert transcription_run.decoding_settings == {"requested_language": "es"}
 
 
+@pytest.mark.parametrize(
+    "explicit_profile",
+    [
+        TranscriptionProfile(),
+        TranscriptionProfile(
+            model="base",
+            device="auto",
+            language="fr",
+            option_groups={"decoding": {"initial_prompt": "Meridian"}},
+        ),
+    ],
+    ids=("compatibility-clears-groups", "complete-profile-preserves-groups"),
+)
+def test_complete_run_profile_replaces_saved_profile_including_option_groups(
+    explicit_profile,
+):
+    saved_profile = TranscriptionProfile(
+        model="small",
+        device="cpu",
+        language="es",
+        option_groups={"decoding": {"initial_prompt": "Aloy"}},
+    )
+    args = SimpleNamespace(
+        transcription_profile=explicit_profile,
+        language=None,
+        model=None,
+        device=None,
+    )
+
+    resolved_profile = process_input_module.resolve_run_transcription_profile(
+        {"preferred_transcription_profile": saved_profile.to_dict()},
+        args,
+    )
+
+    assert resolved_profile == explicit_profile
+    assert resolved_profile.to_dict() == explicit_profile.to_dict()
+
+
+def test_complete_run_profile_rejects_programmatic_scalar_overrides():
+    args = SimpleNamespace(
+        transcription_profile=TranscriptionProfile(),
+        language=None,
+        model="small",
+        device=None,
+    )
+
+    with pytest.raises(
+        ValueError,
+        match="explicit transcription profile cannot be combined",
+    ):
+        process_input_module.resolve_run_transcription_profile({}, args)
+
+
 def test_process_input_uses_saved_preferred_profile_when_cli_fields_are_omitted(
     tmp_path,
     monkeypatch,
@@ -650,6 +793,47 @@ def test_invalid_app_config_uses_compatibility_defaults_without_overwriting_file
     )
     assert transcription_run.model_spec == ModelSpec(name="tiny", device="auto")
     assert "using the compatibility profile" in caplog.text
+    assert "was not modified" in caplog.text
+    assert config_path.read_text(encoding="utf-8") == original_config
+
+
+def test_invalid_app_config_keeps_explicit_complete_run_profile(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    config_path = tmp_path / ".app-config.json"
+    original_config = "{broken"
+    config_path.write_text(original_config, encoding="utf-8")
+    calls = install_successful_profile_pipeline(tmp_path, monkeypatch)
+    explicit_profile = TranscriptionProfile(
+        model="base",
+        device="cpu",
+        language="fr",
+        option_groups={"decoding": {"initial_prompt": "Meridian"}},
+    )
+
+    with caplog.at_level(logging.WARNING):
+        transcription_run = process_input_module.process_input(
+            SimpleNamespace(
+                input="input.mp3",
+                checkpoints=None,
+                segments=None,
+                transcription_profile=explicit_profile,
+                language=None,
+                model=None,
+                device=None,
+                cleaning_mode=None,
+            )
+        )
+
+    assert calls["process_audio_segments"][2] == "fr"
+    assert calls["process_audio_segments"][3].model_spec == ModelSpec(
+        name="base",
+        device="cpu",
+    )
+    assert transcription_run.model_spec == ModelSpec(name="base", device="cpu")
+    assert "using the explicit run profile" in caplog.text
     assert "was not modified" in caplog.text
     assert config_path.read_text(encoding="utf-8") == original_config
 

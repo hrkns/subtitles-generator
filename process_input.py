@@ -657,6 +657,34 @@ def generate_segments_from_checkpoints(checkpoints, total_duration_ms):
 
     return filter_zero_length_segments(segments_to_process)
 
+
+def resolve_run_transcription_profile(app_config, args):
+    """Resolve one complete run profile without unintended saved inheritance."""
+
+    explicit_profile = getattr(args, "transcription_profile", None)
+    explicit_model = getattr(args, "model", None)
+    explicit_device = getattr(args, "device", None)
+    explicit_language = getattr(args, "language", None)
+
+    if explicit_profile is not None:
+        if any(
+            value is not None
+            for value in (explicit_model, explicit_device, explicit_language)
+        ):
+            raise ValueError(
+                "An explicit transcription profile cannot be combined with "
+                "model, device, or language overrides."
+            )
+        return resolve_transcription_profile(saved_profile=explicit_profile)
+
+    return resolve_transcription_profile(
+        saved_profile=app_config.get("preferred_transcription_profile"),
+        model=explicit_model,
+        device=explicit_device,
+        language=explicit_language,
+    )
+
+
 def process_input(args):
     # extract command line args and set defaults
     checkpoints = args.checkpoints
@@ -676,17 +704,21 @@ def process_input(args):
     except ValueError as error:
         app_config_loaded = False
         app_config = deepcopy(APP_CONFIG_DEFAULTS)
+        if getattr(args, "transcription_profile", None) is None:
+            fallback_description = (
+                "the compatibility profile and built-in configuration defaults"
+            )
+        else:
+            fallback_description = (
+                "the explicit run profile and built-in defaults for other "
+                "configuration-backed settings"
+            )
         logging.warning(
-            "Could not load application configuration; using the compatibility "
-            "profile for this run. The existing "
+            "Could not load application configuration; using "
+            f"{fallback_description} for this run. The existing "
             f"configuration file was not modified. Error: {error}"
         )
-    effective_profile = resolve_transcription_profile(
-        saved_profile=app_config.get("preferred_transcription_profile"),
-        model=getattr(args, "model", None),
-        device=getattr(args, "device", None),
-        language=getattr(args, "language", None),
-    )
+    effective_profile = resolve_run_transcription_profile(app_config, args)
     audio_language = resolve_audio_language(effective_profile.language)
     if audio_language is None:
         logging.info("Using automatic audio language detection.")
