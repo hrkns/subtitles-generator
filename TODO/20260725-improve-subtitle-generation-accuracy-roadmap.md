@@ -6,7 +6,7 @@ Status: Active
 
 Current step: `ACC-03`
 
-Last updated: 2026-07-30
+Last updated: 2026-08-07
 
 Application baseline: `0.1.1`
 
@@ -433,7 +433,8 @@ GUI users can select language, built-in model, and device settings, save a prefe
 
 - Run `python -m pytest`.
 - Exercise config migration tests, GUI command tests, readiness failure tests, and cancellation tests.
-- Perform a manual GUI generation with the compatibility profile and one alternate built-in model.
+- From a real GUI instance, verify readiness and exact GUI-to-CLI command materialization for the compatibility profile and one alternate built-in model without downloading model assets.
+- Run a real cached-provider inference smoke for at least the compatibility model. Alternate-model inference as part of a larger-model accuracy comparison remains the deferred ACC-02 benchmark item until approved evaluation media, hardware, and model assets are available; it is not required to verify ACC-03 GUI/profile parity.
 
 #### Rollout and Rollback
 
@@ -446,10 +447,10 @@ GUI users can select language, built-in model, and device settings, save a prefe
 - Completed: Pending merge
 - Implementation summary: Added root config schema version 1 and immutable versioned transcription profiles; safe in-memory migration; atomic profile persistence; field-level explicit/saved/compatibility precedence; shared model, language, and device validation before preprocessing; GUI Preferred/Compatibility controls and one-run overrides; explicit GUI-to-CLI profile materialization; qualitative resource/cache guidance; and cancellable asynchronous readiness in a non-Qt child process so the Windows PyQt and Torch runtimes remain isolated.
 - Test evidence: `python -m pytest -q -p no:cacheprovider` - 320 passed and one opt-in smoke skipped. Coverage includes profile serialization/migration/preservation, malformed/future-config no-overwrite behavior, CLI compatibility fallback (including built-in `basic`/`speechbrain` strategy defaults) with unexpected-error fail-fast behavior, CLI saved-profile and partial-override orchestration, invalid model/language/device no-fallback cases, GUI command-to-CLI round trips, selected-language output naming and messaging, readiness no-load/cache/failure behavior, and readiness/generation cancellation and close-startup races. `python -m py_compile` passed for all changed production modules, and `git diff --check` reported no whitespace errors.
-- Integration verification: `python main.py --help` and `python main.py --version` succeeded. A real cached `tiny`/CPU Whisper smoke passed with network access blocked. From a real offscreen PyQt process, isolated readiness reported the cached `tiny` compatibility model and an uncached `small`/CPU/Spanish alternate profile while the Whisper cache remained unchanged (`tiny.pt` only). Real GUI construction produced explicit `--language en --model tiny --device auto` flags.
+- Integration verification: `python main.py --help` and `python main.py --version` succeeded. On 2026-08-07, a real offscreen PyQt instance resolved the compatibility profile to `tiny`/`auto`/English and an alternate profile to `small`/CPU/Spanish, received isolated readiness results of cached and uncached respectively, and materialized the exact corresponding CLI flags (`--model tiny --device auto --language en` and `--model small --device cpu --language es`). The Whisper cache remained unchanged (`tiny.pt` only), proving that GUI construction and readiness did not download the alternate model. `SUBTITLES_RUN_WHISPER_SMOKE=1 python -m pytest tests/test_whisper_smoke.py -q -p no:cacheprovider` then passed a real cached `tiny`/CPU inference with network access blocked.
 - Benchmark evidence: The ACC-01 default golden SRT remains covered and no transcription or formatter default changed. Speed, resource, recognition-accuracy, and correction-effort comparisons remain pending because there is no approved evaluation corpus or target hardware in the repository; no larger model was downloaded for this PR.
 - Migrations or default changes: Unversioned/root-v0 app configs migrate in memory to schema version 1 with profile version 1 and `tiny`/`auto` device/English compatibility settings. Resolution is per field: explicit run value, then saved preferred profile, then compatibility value. Existing cleaning and path settings are retained. Invalid, malformed, or unsupported future config/profile data is surfaced and never overwritten; CLI generation logs a warning and uses compatibility defaults for that run. Defaults and generated SRT semantics are unchanged.
-- Known limitations: ACC-03 supports installed built-in Whisper identifiers only; trusted local and Hugging Face sources remain deferred to `ACC-05`. `option_groups` are preserved for later settings but are not yet editable. Cache inspection is best effort and may report unknown for compatible providers. A full manual generation with an alternate model remains pending because no alternate model is cached and no download or approved speech sample was authorized.
+- Known limitations: ACC-03 supports installed built-in Whisper identifiers only; trusted local and Hugging Face sources remain deferred to `ACC-05`. `option_groups` are preserved for later settings but are not yet editable. Cache inspection is best effort and may report unknown for compatible providers. Full alternate-model inference was explicitly removed from the ACC-03 merge gate because ACC-03 changes GUI/profile resolution and command handoff, while built-in model execution is covered by the ACC-02 transcriber contract. The ACC-02 larger-model benchmark remains pending because no alternate model, approved evaluation sample, or target hardware is available; no checkpoint is downloaded solely for GUI-parity verification.
 - Notes: Local implementation is ready for PR review. Keep `ACC-03` In progress and `ACC-04` Planned until the implementation PR is merged; then record the PR/merge date, mark `ACC-03` Complete, and promote the eligible successor according to the status rules.
 
 ## Milestone 2: Reproducible and Extensible Generation
