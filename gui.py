@@ -329,11 +329,21 @@ class Worker(QObject):
         return self.process is not None and self.process.poll() is None
 
     def stop(self):
-        # Record cancellation even when Popen has not assigned the process yet.
-        self.cancelled = True
+        process = self.process
+        # Record cancellation when Popen has not assigned the process yet so
+        # run() can terminate it immediately after startup.
+        if process is None:
+            self.cancelled = True
+            return
+
         try:
-            if self.process is not None and self.process.poll() is None:
-                self.process.terminate()
+            # The child may have exited while its queued finished signal is
+            # still waiting for the GUI thread. Preserve that real outcome.
+            if process.poll() is not None:
+                return
+
+            self.cancelled = True
+            process.terminate()
         except OSError:
             logging.debug(
                 "Subtitle generation process exited while cancellation was requested.",
@@ -341,10 +351,17 @@ class Worker(QObject):
             )
 
     def kill(self):
-        self.cancelled = True
+        process = self.process
+        if process is None:
+            self.cancelled = True
+            return
+
         try:
-            if self.process is not None and self.process.poll() is None:
-                self.process.kill()
+            if process.poll() is not None:
+                return
+
+            self.cancelled = True
+            process.kill()
         except OSError:
             logging.debug(
                 "Subtitle generation process exited before forced shutdown.",

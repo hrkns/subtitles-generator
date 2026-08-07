@@ -270,6 +270,43 @@ def test_worker_stop_terminates_running_process():
     worker.stop()
 
     assert fake_process.terminated is True
+    assert worker.cancelled is True
+
+
+@pytest.mark.parametrize(
+    ("return_code", "failure_message", "expected_status"),
+    [
+        (0, None, "Generation status: Completed successfully"),
+        (
+            1,
+            "Script execution failed: output failed",
+            "Generation status: Failed. Script execution failed: output failed",
+        ),
+    ],
+    ids=("success", "failure"),
+)
+@pytest.mark.parametrize("cancel_method", ["stop", "kill"])
+def test_worker_cancellation_preserves_process_outcome_when_finish_callback_is_pending(
+    monkeypatch,
+    return_code,
+    failure_message,
+    expected_status,
+    cancel_method,
+):
+    widget, _updates = create_widget(monkeypatch)
+    worker = gui.Worker(["python", "main.py"])
+    fake_process = FakeProcess(return_code=return_code)
+    fake_process.terminated = True
+    worker.process = fake_process
+    worker.return_code = return_code
+    worker.failure_message = failure_message
+    widget.worker = worker
+
+    getattr(worker, cancel_method)()
+    widget.script_finished()
+
+    assert worker.cancelled is False
+    assert widget.generationStatusLabel.text == expected_status
 
 
 def test_worker_stop_before_run_prevents_subprocess_launch(monkeypatch):
@@ -316,6 +353,7 @@ def test_worker_kill_kills_running_process():
     worker.kill()
 
     assert fake_process.killed is True
+    assert worker.cancelled is True
 
 
 def test_select_file_updates_selected_input_and_config(monkeypatch):
