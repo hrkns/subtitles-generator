@@ -797,6 +797,40 @@ def test_invalid_app_config_uses_compatibility_defaults_without_overwriting_file
     assert config_path.read_text(encoding="utf-8") == original_config
 
 
+def test_declared_profile_config_error_uses_compatibility_defaults(
+    tmp_path,
+    monkeypatch,
+    caplog,
+):
+    monkeypatch.setattr(
+        process_input_module,
+        "load_app_config",
+        lambda: (_ for _ in ()).throw(
+            process_input_module.TranscriptionProfileError(
+                "invalid preferred transcription profile"
+            )
+        ),
+    )
+    calls = install_successful_profile_pipeline(tmp_path, monkeypatch)
+
+    with caplog.at_level(logging.WARNING):
+        transcription_run = process_input_module.process_input(
+            SimpleNamespace(
+                input="input.mp3",
+                checkpoints=None,
+                segments=None,
+                language=None,
+                model=None,
+                device=None,
+                cleaning_mode=None,
+            )
+        )
+
+    assert calls["process_audio_segments"][2] == "en"
+    assert transcription_run.model_spec == ModelSpec(name="tiny", device="auto")
+    assert "using the compatibility profile" in caplog.text
+
+
 def test_invalid_app_config_keeps_explicit_complete_run_profile(
     tmp_path,
     monkeypatch,
@@ -879,11 +913,12 @@ def test_invalid_app_config_passes_built_in_settings_to_explicit_cleaning_mode(
     assert config_path.read_text(encoding="utf-8") == original_config
 
 
-def test_unexpected_app_config_load_error_fails_fast(monkeypatch):
+@pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
+def test_unexpected_app_config_load_error_fails_fast(monkeypatch, error_type):
     monkeypatch.setattr(
         process_input_module,
         "load_app_config",
-        lambda: (_ for _ in ()).throw(RuntimeError("unexpected config loader bug")),
+        lambda: (_ for _ in ()).throw(error_type("unexpected config loader bug")),
     )
     monkeypatch.setattr(
         process_input_module,
@@ -893,7 +928,7 @@ def test_unexpected_app_config_load_error_fails_fast(monkeypatch):
         ),
     )
 
-    with pytest.raises(RuntimeError, match="unexpected config loader bug"):
+    with pytest.raises(error_type, match="unexpected config loader bug"):
         process_input_module.process_input(
             SimpleNamespace(
                 input="input.mp3",

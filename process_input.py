@@ -12,10 +12,12 @@ from config import AUDIO_CACHE_DIR, TMP_DIR
 from modules import (
     APP_CONFIG_DEFAULTS,
     AUTO_TRANSCRIPTION_LANGUAGE,
+    AppConfigError,
     DEFAULT_TRANSCRIPTION_LANGUAGE,
     ModelSpec,
     TranscriptionRun,
     TranscriptionSegment,
+    TranscriptionProfileError,
     WhisperTimestampedTranscriber,
     convert_hhmmss_to_ms,
     format_ms_duration,
@@ -235,7 +237,7 @@ def load_cleaning_strategy_settings(settings_key):
     default_settings = APP_CONFIG_DEFAULTS[settings_key]
     try:
         persisted_settings = load_cleaning_settings()
-    except ValueError as error:
+    except (AppConfigError, TranscriptionProfileError) as error:
         logging.warning(
             "Could not load application configuration while resolving cleaning "
             f"settings; using built-in {settings_key} defaults for this run. "
@@ -701,7 +703,7 @@ def process_input(args):
     app_config_loaded = True
     try:
         app_config = load_app_config()
-    except ValueError as error:
+    except (AppConfigError, TranscriptionProfileError) as error:
         app_config_loaded = False
         app_config = deepcopy(APP_CONFIG_DEFAULTS)
         if getattr(args, "transcription_profile", None) is None:

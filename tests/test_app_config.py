@@ -332,6 +332,24 @@ def test_malformed_app_config_is_actionable_and_never_overwritten(
     assert config_path.read_text(encoding="utf-8") == original_text
 
 
+def test_non_utf8_app_config_raises_declared_error_and_is_never_overwritten(
+    tmp_path,
+):
+    config_path = tmp_path / "app-config.json"
+    original_bytes = b"\xff\xfe\x00"
+    config_path.write_bytes(original_bytes)
+
+    with pytest.raises(app_config_module.AppConfigError, match="Could not read .*app config"):
+        _load(config_path)
+    with pytest.raises(app_config_module.AppConfigError, match="Could not read .*app config"):
+        app_config_module.save_app_config(
+            app_config_module.APP_CONFIG_DEFAULTS,
+            config_path=str(config_path),
+        )
+
+    assert config_path.read_bytes() == original_bytes
+
+
 @pytest.mark.parametrize(
     "existing_config, expected_error",
     [

@@ -412,15 +412,23 @@ def test_resolve_cleaning_mode_rejects_unknown_modes():
     "settings_key",
     ["basic_strategy_settings", "speechbrain_strategy_settings"],
 )
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        process_input_module.AppConfigError,
+        process_input_module.TranscriptionProfileError,
+    ],
+)
 def test_cleaning_strategy_settings_use_built_in_defaults_when_config_is_invalid(
     monkeypatch,
     caplog,
     settings_key,
+    error_type,
 ):
     monkeypatch.setattr(
         process_input_module,
         "load_cleaning_settings",
-        lambda: (_ for _ in ()).throw(ValueError("invalid app config")),
+        lambda: (_ for _ in ()).throw(error_type("invalid app config")),
     )
 
     with caplog.at_level(logging.WARNING):
@@ -434,14 +442,18 @@ def test_cleaning_strategy_settings_use_built_in_defaults_when_config_is_invalid
     assert "was not modified" in caplog.text
 
 
-def test_cleaning_strategy_settings_do_not_hide_unexpected_loader_errors(monkeypatch):
+@pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
+def test_cleaning_strategy_settings_do_not_hide_unexpected_loader_errors(
+    monkeypatch,
+    error_type,
+):
     monkeypatch.setattr(
         process_input_module,
         "load_cleaning_settings",
-        lambda: (_ for _ in ()).throw(RuntimeError("unexpected loader bug")),
+        lambda: (_ for _ in ()).throw(error_type("unexpected loader bug")),
     )
 
-    with pytest.raises(RuntimeError, match="unexpected loader bug"):
+    with pytest.raises(error_type, match="unexpected loader bug"):
         process_input_module.load_cleaning_strategy_settings(
             "basic_strategy_settings"
         )

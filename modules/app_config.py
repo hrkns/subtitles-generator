@@ -73,7 +73,7 @@ def _load_json_dict(file_path, description, *, strict=False):
     try:
         with open(file_path, "r", encoding="utf-8") as file:
             persisted_data = json.load(file)
-    except (OSError, json.JSONDecodeError) as e:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         message = f"Could not read {description} from {file_path}: {str(e)}"
         if strict:
             raise AppConfigError(message) from e
