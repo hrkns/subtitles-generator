@@ -140,15 +140,18 @@ def _install_stub_modules():
                 self.waited = False
                 self.request_interruption_called = False
                 self.terminate_called = False
+                self.running = False
 
             def start(self):
                 self.started_called = True
+                self.running = True
 
             def requestInterruption(self):
                 self.request_interruption_called = True
 
             def quit(self):
                 self.quit_called = True
+                self.running = False
                 self.finished.emit()
 
             def wait(self, _timeout=None):
@@ -157,6 +160,10 @@ def _install_stub_modules():
 
             def terminate(self):
                 self.terminate_called = True
+                self.running = False
+
+            def isRunning(self):
+                return self.running
 
         class QWidget:
             def __init__(self, *_args, **_kwargs):
@@ -208,11 +215,27 @@ def _install_stub_modules():
                 self.items = []
                 self._current_text = ""
                 self.currentTextChanged = _BoundSignal()
+                self.disabled = False
+                self.editable = False
 
             def addItems(self, items):
-                self.items.extend(items)
+                for item in items:
+                    self.addItem(item)
+
+            def addItem(self, item):
+                self.items.append(item)
                 if not self._current_text and self.items:
                     self._current_text = self.items[0]
+
+            def clear(self):
+                self.items.clear()
+                self._current_text = ""
+
+            def count(self):
+                return len(self.items)
+
+            def itemText(self, index):
+                return self.items[index]
 
             def currentText(self):
                 return self._current_text
@@ -223,16 +246,29 @@ def _install_stub_modules():
                 self._current_text = text
                 self.currentTextChanged.emit(text)
 
+            def setEditable(self, value):
+                self.editable = value
+
+            def isEditable(self):
+                return self.editable
+
+            def setDisabled(self, value):
+                self.disabled = value
+
         class QCheckBox:
             def __init__(self, text=""):
                 self.text = text
                 self.checked = False
+                self.disabled = False
 
             def setChecked(self, value):
                 self.checked = value
 
             def isChecked(self):
                 return self.checked
+
+            def setDisabled(self, value):
+                self.disabled = value
 
         class QTextEdit:
             def __init__(self):
@@ -384,11 +420,13 @@ def isolate_persisted_cleaning_state(tmp_path, monkeypatch):
     monkeypatch.setattr(cleaning_settings_module, "save_cleaning_settings", isolated_save_cleaning_settings)
     monkeypatch.setattr(modules_module, "load_cleaning_settings", isolated_load_cleaning_settings)
     monkeypatch.setattr(modules_module, "save_cleaning_settings", isolated_save_cleaning_settings)
+    monkeypatch.setattr(modules_module, "load_app_config", isolated_load_app_config)
 
     if "process_input" in sys.modules:
         process_input_module = sys.modules["process_input"]
         monkeypatch.setattr(process_input_module, "load_cleaning_settings", isolated_load_cleaning_settings, raising=False)
         monkeypatch.setattr(process_input_module, "save_cleaning_settings", isolated_save_cleaning_settings, raising=False)
+        monkeypatch.setattr(process_input_module, "load_app_config", isolated_load_app_config, raising=False)
 
     if "gui" in sys.modules:
         gui_module = sys.modules["gui"]

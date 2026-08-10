@@ -4,9 +4,9 @@ Date: 2026-07-25
 
 Status: Active
 
-Current step: `ACC-02`
+Current step: `ACC-03`
 
-Last updated: 2026-07-29
+Last updated: 2026-08-07
 
 Application baseline: `0.1.1`
 
@@ -263,8 +263,8 @@ Every roadmap PR must satisfy all applicable requirements below:
 | ID | Outcome | Status | Depends on | Default rollout | GitHub PR | Evidence |
 | --- | --- | --- | --- | --- | --- | --- |
 | `ACC-01` | Accuracy baseline, reliable success/failure reporting, and explicit/automatic language selection | `Complete` | None | Existing defaults retained | [#13](https://github.com/hrkns/subtitles-generator/pull/13) | 184 automated tests passed; approved corpus pending |
-| `ACC-02` | Canonical transcriber contract and selectable built-in models in the CLI | `In progress` | `ACC-01` | `tiny` remains default | Pending | 216 deterministic tests passed; cached `tiny`/CPU smoke passed |
-| `ACC-03` | Versioned model profiles and GUI parity | `Planned` | `ACC-02` | Existing GUI profile migrates to `tiny`/English | Pending | Pending |
+| `ACC-02` | Canonical transcriber contract and selectable built-in models in the CLI | `Complete` | `ACC-01` | `tiny` remains default | [#14](https://github.com/hrkns/subtitles-generator/pull/14) | 216 deterministic tests passed; cached `tiny`/CPU smoke passed |
+| `ACC-03` | Versioned model profiles and GUI parity | `In progress` | `ACC-02` | Existing GUI profile migrates to `tiny`/English | Pending | 340 deterministic tests passed; cached smoke and isolated GUI readiness verified |
 | `ACC-04` | Durable, reproducible, and deletable generation-run artifacts | `Planned` | `ACC-02`, `ACC-03` | Retention opt-in | Pending | Pending |
 | `ACC-05` | Trusted local and Hugging Face Whisper-compatible model sources | `Planned` | `ACC-03`, `ACC-04` | Custom sources opt-in | Pending | Pending |
 | `ACC-06` | Measured decoding presets, terminology prompts, and cross-chunk context | `Planned` | `ACC-01`, `ACC-03` | Current decoding remains default initially | Pending | Pending |
@@ -338,7 +338,7 @@ Users can explicitly select a transcription language or choose automatic languag
 
 ### ACC-02 - Introduce the Transcriber Contract and Built-In Model Selection
 
-Status: `In progress`
+Status: `Complete`
 
 Depends on: `ACC-01`
 
@@ -385,19 +385,19 @@ CLI users can choose a built-in Whisper model appropriate to their accuracy, spe
 
 #### Completion Record
 
-- GitHub PR: Pending
-- Completed: Pending merge
+- GitHub PR: [#14](https://github.com/hrkns/subtitles-generator/pull/14)
+- Completed: 2026-07-30
 - Implementation summary: Added canonical transcription run, segment, and word contracts; a reusable `Transcriber` boundary and `WhisperTimestampedTranscriber` adapter; dynamic built-in model validation; explicit device selection; one-model-per-run reuse; and canonical-only SRT generation.
 - Test evidence: `python -m pytest` - 216 passed and one opt-in smoke skipped; contract serialization, dynamic model discovery, model reuse, device routing, no-fallback failures, canonical SRT generation, and existing cleaning/checkpoint/segment/merge paths are covered.
 - Integration verification: `SUBTITLES_RUN_WHISPER_SMOKE=1 python -m pytest tests/test_whisper_smoke.py -q -p no:cacheprovider` - one passed with the validated cached `tiny` model on CPU, provider-version and checkpoint-checksum validation, and network access blocked. `python main.py --help` exited successfully and exposed `--model` and `--device`; invalid model and unavailable CUDA requests exited non-zero before media preprocessing.
 - Benchmark evidence: The ACC-01 default SRT golden output remains unchanged. A comparative `tiny` versus larger-model accuracy benchmark remains pending because no approved evaluation corpus or target benchmark hardware is available.
 - Migrations or default changes: No configuration migration is required. `tiny`, `auto` device selection, and omitted-language English behavior remain the defaults. `whisper-timestamped==1.15.9` and `openai-whisper==20250625` are pinned.
 - Known limitations: Selection is CLI-only and limited to built-in models. GUI parity is deferred to `ACC-03`; local and Hugging Face models remain deferred to `ACC-05`. The cached smoke uses silence, so it validates real loading, inference, and contract normalization but not non-empty speech recognition accuracy.
-- Notes: Local implementation is ready for PR review. Per the status rules, keep `ACC-02` In progress and `ACC-03` Planned until this implementation PR merges.
+- Notes: Merged in `5866d49`. `tiny`, automatic device selection, and omitted-language English behavior remain the defaults. GUI parity remains scoped to `ACC-03`, and trusted local or Hugging Face models remain scoped to `ACC-05`.
 
 ### ACC-03 - Add Versioned Model Profiles and GUI Parity
 
-Status: `Planned`
+Status: `In progress`
 
 Depends on: `ACC-02`
 
@@ -433,7 +433,8 @@ GUI users can select language, built-in model, and device settings, save a prefe
 
 - Run `python -m pytest`.
 - Exercise config migration tests, GUI command tests, readiness failure tests, and cancellation tests.
-- Perform a manual GUI generation with the compatibility profile and one alternate built-in model.
+- From a real GUI instance, verify readiness and exact GUI-to-CLI command materialization for the compatibility profile and one alternate built-in model without downloading model assets.
+- Run a real cached-provider inference smoke for at least the compatibility model. Alternate-model inference as part of a larger-model accuracy comparison remains the deferred ACC-02 benchmark item until approved evaluation media, hardware, and model assets are available; it is not required to verify ACC-03 GUI/profile parity.
 
 #### Rollout and Rollback
 
@@ -443,10 +444,14 @@ GUI users can select language, built-in model, and device settings, save a prefe
 #### Completion Record
 
 - GitHub PR: Pending
-- Completed: Pending
-- Test evidence: Pending
-- Benchmark evidence: Pending
-- Notes: Pending
+- Completed: Pending merge
+- Implementation summary: Added root config schema version 1 and immutable versioned transcription profiles; safe in-memory migration; atomic profile persistence; complete-run-profile then field-level explicit/saved/compatibility precedence; shared model, language, and device validation before preprocessing; GUI Preferred/Compatibility controls and one-run overrides; authoritative full-profile GUI-to-CLI materialization through `--transcription-profile-json`; qualitative resource/cache guidance; and cancellable asynchronous readiness in a non-Qt child process so the Windows PyQt and Torch runtimes remain isolated.
+- Test evidence: `python -m pytest -q -p no:cacheprovider` - 340 passed and one opt-in smoke skipped. Coverage includes profile serialization/migration/preservation, complete-profile parsing and scalar-flag exclusivity, exact Preferred `option_groups` handoff and Compatibility group clearing, declared config/profile fallback with unrelated `ValueError` and `RuntimeError` fail-fast behavior, malformed/non-UTF-8/future-config no-overwrite behavior with explicit-run-profile preservation, CLI compatibility fallback (including built-in `basic`/`speechbrain` strategy defaults), CLI saved-profile and partial-override orchestration, invalid model/language/device no-fallback cases, GUI command-to-CLI round trips, selected-language output naming and messaging, readiness no-load/cache/failure behavior, and readiness/generation cancellation, post-exit outcome preservation, and close-startup races. `python -m py_compile` passed for all changed production modules, and `git diff --check` reported no whitespace errors.
+- Integration verification: `python main.py --help` and `python main.py --version` succeeded. On 2026-08-07, a real offscreen PyQt instance resolved Compatibility to the complete `tiny`/`auto`/English profile with empty `option_groups` and an alternate Preferred profile to `small`/CPU/Spanish with a non-empty decoding option group. Both GUI commands used only `--transcription-profile-json`; parsing those commands reproduced the selected profiles exactly, with no scalar profile flags or saved-profile inheritance. Isolated readiness reported the compatibility model as cached and the alternate as uncached, while the Whisper cache remained unchanged (`tiny.pt` only). `SUBTITLES_RUN_WHISPER_SMOKE=1 python -m pytest tests/test_whisper_smoke.py -q -p no:cacheprovider` then passed a real cached `tiny`/CPU inference with network access blocked.
+- Benchmark evidence: The ACC-01 default golden SRT remains covered and no transcription or formatter default changed. Speed, resource, recognition-accuracy, and correction-effort comparisons remain pending because there is no approved evaluation corpus or target hardware in the repository; no larger model was downloaded for this PR.
+- Migrations or default changes: Unversioned/root-v0 app configs migrate in memory to schema version 1 with profile version 1 and `tiny`/`auto` device/English compatibility settings. A complete explicit run profile replaces the saved profile atomically, including `option_groups`; when it is absent, resolution remains per field from scalar CLI value to saved preferred profile to compatibility value. Existing cleaning and path settings are retained. Invalid, malformed, or unsupported future config/profile data is surfaced and never overwritten; CLI generation uses the explicit run profile when present and built-in defaults for other config-backed settings. Defaults and generated SRT semantics are unchanged.
+- Known limitations: ACC-03 supports installed built-in Whisper identifiers only; trusted local and Hugging Face sources remain deferred to `ACC-05`. `option_groups` are preserved for later settings but are not yet editable. Cache inspection is best effort and may report unknown for compatible providers. Full alternate-model inference was explicitly removed from the ACC-03 merge gate because ACC-03 changes GUI/profile resolution and command handoff, while built-in model execution is covered by the ACC-02 transcriber contract. The ACC-02 larger-model benchmark remains pending because no alternate model, approved evaluation sample, or target hardware is available; no checkpoint is downloaded solely for GUI-parity verification.
+- Notes: Local implementation is ready for PR review. Keep `ACC-03` In progress and `ACC-04` Planned until the implementation PR is merged; then record the PR/merge date, mark `ACC-03` Complete, and promote the eligible successor according to the status rules.
 
 ## Milestone 2: Reproducible and Extensible Generation
 

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 import json
 import math
 import os
+import re
 from threading import Lock
 from types import MappingProxyType
 from typing import Any, ClassVar
@@ -21,7 +22,10 @@ from typing import Any, ClassVar
 TRANSCRIPTION_SCHEMA_VERSION = 1
 DEFAULT_MODEL_NAME = "tiny"
 DEFAULT_DEVICE = "auto"
-SUPPORTED_DEVICES = frozenset({"auto", "cpu", "cuda", "mps"})
+DEFAULT_TRANSCRIPTION_LANGUAGE = "en"
+AUTO_TRANSCRIPTION_LANGUAGE = "auto"
+SUPPORTED_DEVICE_OPTIONS = ("auto", "cpu", "cuda", "mps")
+SUPPORTED_DEVICES = frozenset(SUPPORTED_DEVICE_OPTIONS)
 
 
 class TranscriptionContractError(ValueError):
@@ -34,6 +38,91 @@ class TranscriptionConfigurationError(ValueError):
 
 class TranscriptionError(RuntimeError):
     """Raised when a configured transcription operation cannot complete."""
+
+
+def resolve_whisper_language(provider: object, language: object) -> str | None:
+    """Resolve a language selection using a Whisper provider's registry.
+
+    ``None`` represents an omitted application option and preserves the
+    compatibility default of English.  The explicit string ``"auto"`` returns
+    ``None`` for the provider, which enables automatic language detection.
+    """
+
+    if language is None:
+        return DEFAULT_TRANSCRIPTION_LANGUAGE
+    if not isinstance(language, str):
+        raise TranscriptionConfigurationError(
+            "Audio language must be a Whisper language code/name or 'auto'."
+        )
+
+    normalized_language = language.strip().lower()
+    if not normalized_language:
+        raise TranscriptionConfigurationError(
+            "Audio language must be a Whisper language code/name or 'auto'."
+        )
+    if normalized_language == AUTO_TRANSCRIPTION_LANGUAGE:
+        return None
+
+    tokenizer = getattr(provider, "tokenizer", None)
+    supported_languages = getattr(tokenizer, "LANGUAGES", None)
+    language_aliases = getattr(tokenizer, "TO_LANGUAGE_CODE", None)
+    if isinstance(supported_languages, Mapping) and supported_languages:
+        if normalized_language in supported_languages:
+            return normalized_language
+        if isinstance(language_aliases, Mapping):
+            language_code = language_aliases.get(normalized_language)
+            if language_code in supported_languages:
+                return language_code
+        raise TranscriptionConfigurationError(
+            f"Unsupported audio language '{language}'. "
+            "Use a Whisper language code/name or 'auto'."
+        )
+
+    # Lightweight compatible providers may not expose the official registry.
+    # Conventional ISO-style language codes remain usable in that case.
+    if re.fullmatch(r"[a-z]{2,3}", normalized_language):
+        return normalized_language
+    raise TranscriptionConfigurationError(
+        f"Unsupported audio language '{language}'. "
+        "Use a two- or three-letter language code or 'auto'."
+    )
+
+
+def validate_model_language_compatibility(
+    model: ModelSpec | str,
+    language: str | None,
+) -> None:
+    """Reject an explicit non-English language for an English-only model.
+
+    The language is expected to have already been resolved by
+    :func:`resolve_whisper_language`.  Automatic detection remains valid for an
+    ``.en`` model because no conflicting language is forced into the provider.
+    """
+
+    model_name = model.name if isinstance(model, ModelSpec) else model
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise TranscriptionConfigurationError(
+            "Built-in Whisper model name must be a non-empty string."
+        )
+    if language is not None and (
+        not isinstance(language, str) or not language.strip()
+    ):
+        raise TranscriptionConfigurationError(
+            "Resolved transcription language must be a non-empty string or null."
+        )
+
+    normalized_model_name = model_name.strip().lower()
+    normalized_language = None if language is None else language.strip().lower()
+    if (
+        normalized_model_name.endswith(".en")
+        and normalized_language is not None
+        and normalized_language != "en"
+    ):
+        raise TranscriptionConfigurationError(
+            f"English-only Whisper model '{model_name.strip()}' cannot be used "
+            f"with explicit language '{language.strip()}'. Choose language 'en' "
+            "or 'auto', or select a multilingual model."
+        )
 
 
 def _require_mapping(value: object, context: str) -> Mapping[str, Any]:
@@ -143,7 +232,9 @@ class ModelSpec:
                 "Whisper device must be one of: auto, cpu, cuda, mps."
             )
 
-        normalized_name = self.name.strip()
+        # Built-in Whisper identifiers are case-insensitive at the application
+        # boundary, matching CLI parsing and the editable GUI control.
+        normalized_name = self.name.strip().lower()
         normalized_device = self.device.strip().lower()
         if normalized_device not in SUPPORTED_DEVICES:
             supported = ", ".join(sorted(SUPPORTED_DEVICES))
@@ -808,6 +899,7 @@ class WhisperTimestampedTranscriber(Transcriber):
             )
         if language is not None:
             language = language.strip()
+        validate_model_language_compatibility(self._model_spec, language)
 
         model = self._get_model()
         try:

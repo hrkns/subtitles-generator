@@ -2,26 +2,57 @@ import sys
 import os
 import subprocess
 import importlib
+import json
 import logging
 import time
+from pathlib import Path
+from threading import Lock
 from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QPushButton, QTextEdit, QLabel, QFileDialog, QMessageBox, QComboBox, QCheckBox
 from PyQt5.QtCore import pyqtSignal, QObject, QThread
-from modules import load_app_config, update_app_config
+from modules import (
+    READINESS_RESULT_PREFIX,
+    SUPPORTED_DEVICE_OPTIONS,
+    TranscriptionProfile,
+    compatibility_transcription_profile,
+    load_app_config,
+    resolve_transcription_profile,
+    update_app_config,
+)
 
 
 SUPPORTED_CLEANING_MODES = ("off", "basic", "speechbrain")
 DEFAULT_CLEANING_MODE = "off"
 SCRIPT_WORKER_SHUTDOWN_TIMEOUT_MS = 1000
 SPEECHBRAIN_VALIDATION_SHUTDOWN_TIMEOUT_MS = 1000
+TRANSCRIPTION_VALIDATION_SHUTDOWN_TIMEOUT_MS = 1000
 CLEANING_PERFORMANCE_WARNING = (
     "Audio cleanup performance is still unstable and may vary depending on the platform where it is executed."
 )
 SPEECHBRAIN_ENHANCEMENT_MODULE = "speechbrain.inference.enhancement"
 DEFAULT_AUDIO_LANGUAGE = "en"
+PREFERRED_PROFILE_LABEL = "Preferred"
+COMPATIBILITY_PROFILE_LABEL = "Compatibility (tiny / auto device / English)"
+COMMON_BUILT_IN_MODELS = (
+    "tiny",
+    "tiny.en",
+    "base",
+    "base.en",
+    "small",
+    "small.en",
+    "medium",
+    "medium.en",
+    "large-v1",
+    "large-v2",
+    "large-v3",
+    "large",
+    "large-v3-turbo",
+    "turbo",
+)
 DEFAULT_OUTPUT_WARNING = (
     "Warning: No output file selected. A default file named "
-    f"{DEFAULT_AUDIO_LANGUAGE}_<timestamp>.srt will be generated in the same folder as the input file."
+    "<selected-language>_<timestamp>.srt will be generated in the same folder "
+    "as the input file, based on the selected transcription language."
 )
 
 
@@ -31,6 +62,81 @@ def build_default_output_path(input_path, language_code=DEFAULT_AUDIO_LANGUAGE, 
 
     output_filename = f"{language_code}_{timestamp_ms}.srt"
     return os.path.join(os.path.dirname(input_path), output_filename)
+
+
+def output_language_label(language):
+    """Return a filesystem-safe label for the selected language mode."""
+
+    normalized = "".join(
+        character if character.isalnum() or character in {"-", "_"} else "_"
+        for character in str(language).strip().lower()
+    ).strip("_")
+    return normalized or DEFAULT_AUDIO_LANGUAGE
+
+
+def model_resource_guidance(model_name):
+    normalized_model = str(model_name).strip().lower()
+    family = normalized_model.removesuffix(".en")
+    if family.startswith(("tiny", "base")):
+        resources = "lower memory use and faster inference, with a lower potential accuracy ceiling"
+    elif family.startswith("small"):
+        resources = "moderate memory and compute use, balancing speed and potential accuracy"
+    elif family.startswith(("medium", "large", "turbo")):
+        resources = "higher memory and compute use; generation can be substantially slower on CPU"
+    else:
+        resources = "resource needs reported by the installed Whisper provider"
+
+    english_only = " This .en model is English-only." if normalized_model.endswith(".en") else ""
+    return (
+        f"Resource guidance: {model_name or 'the selected model'} has {resources}.{english_only} "
+        "Selecting or validating a model does not download it. Starting generation may download "
+        "uncached model assets."
+    )
+
+
+def validate_transcription_runtime_ready(profile, *, process_started=None):
+    """Run readiness in a non-Qt child process and return its guidance."""
+
+    resolved_profile = resolve_transcription_profile(profile)
+    probe_script = Path(__file__).resolve().parent / "modules" / "transcription_readiness.py"
+    process = subprocess.Popen(
+        [sys.executable, str(probe_script)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if process_started is not None:
+        process_started(process)
+    stdout, stderr = process.communicate(input=resolved_profile.to_json())
+
+    result = None
+    for line in reversed(stdout.splitlines()):
+        if not line.startswith(READINESS_RESULT_PREFIX):
+            continue
+        try:
+            candidate = json.loads(line[len(READINESS_RESULT_PREFIX):])
+        except json.JSONDecodeError as error:
+            raise RuntimeError(
+                "Transcription readiness returned malformed result data."
+            ) from error
+        if (
+            not isinstance(candidate, dict)
+            or not isinstance(candidate.get("ready"), bool)
+            or not isinstance(candidate.get("message"), str)
+        ):
+            raise RuntimeError(
+                "Transcription readiness returned an invalid result structure."
+            )
+        result = candidate
+        break
+
+    if result is None:
+        detail = stderr.strip() or stdout.strip() or f"exit code {process.returncode}"
+        raise RuntimeError(f"Transcription readiness probe failed: {detail}")
+    if not result["ready"]:
+        raise RuntimeError(result["message"])
+    return result["message"]
 
 
 def is_missing_requested_module(error, requested_module):
@@ -79,14 +185,96 @@ def validate_speechbrain_runtime_ready():
 class SpeechBrainRuntimeValidationWorker(QObject):
     finished = pyqtSignal(bool, str)
 
+    def __init__(self):
+        super().__init__()
+        self.cancelled = False
+
+    def cancel(self):
+        self.cancelled = True
+
     def run(self):
+        if self.cancelled:
+            self.finished.emit(False, "SpeechBrain readiness check was cancelled.")
+            return
         try:
             validate_speechbrain_runtime_ready()
         except Exception as e:
             self.finished.emit(False, str(e))
             return
 
+        if self.cancelled:
+            self.finished.emit(False, "SpeechBrain readiness check was cancelled.")
+            return
         self.finished.emit(True, "")
+
+
+class TranscriptionRuntimeValidationWorker(QObject):
+    finished = pyqtSignal(int, bool, str)
+
+    def __init__(self, request_token, profile):
+        super().__init__()
+        self.request_token = request_token
+        self.profile = resolve_transcription_profile(profile)
+        self.cancelled = False
+        self.probeProcess = None
+        self.probeProcessLock = Lock()
+
+    def cancel(self):
+        with self.probeProcessLock:
+            self.cancelled = True
+            process = self.probeProcess
+        try:
+            if process is not None and process.poll() is None:
+                process.terminate()
+        except OSError:
+            logging.debug(
+                "Transcription readiness probe exited while cancellation was requested.",
+                exc_info=True,
+            )
+
+    def register_probe_process(self, process):
+        with self.probeProcessLock:
+            self.probeProcess = process
+            cancelled = self.cancelled
+        try:
+            if cancelled and process.poll() is None:
+                process.terminate()
+        except OSError:
+            logging.debug(
+                "Transcription readiness probe exited during startup cancellation.",
+                exc_info=True,
+            )
+
+    def emit_cancelled(self):
+        self.finished.emit(
+            self.request_token,
+            False,
+            "Transcription readiness check was cancelled.",
+        )
+
+    def run(self):
+        if self.cancelled:
+            self.emit_cancelled()
+            return
+        try:
+            message = validate_transcription_runtime_ready(
+                self.profile,
+                process_started=self.register_probe_process,
+            )
+        except Exception as e:
+            if self.cancelled:
+                self.emit_cancelled()
+                return
+            self.finished.emit(self.request_token, False, str(e))
+            return
+        finally:
+            with self.probeProcessLock:
+                self.probeProcess = None
+
+        if self.cancelled:
+            self.emit_cancelled()
+            return
+        self.finished.emit(self.request_token, True, message)
 
 
 class Worker(QObject):
@@ -99,25 +287,41 @@ class Worker(QObject):
         self.process = None
         self.return_code = None
         self.failure_message = None
+        self.cancelled = False
 
     def run(self):
         self.return_code = None
         self.failure_message = None
+        if self.cancelled:
+            self.finished.emit()
+            return
         try:
             # Run the command in a subprocess and emit its output
             self.process = subprocess.Popen(self.command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+            # Cancellation can arrive while Popen is starting, before the
+            # process handle is assigned.  Honor that request immediately once
+            # the handle becomes available.
+            try:
+                if self.cancelled and self.process.poll() is None:
+                    self.process.terminate()
+            except OSError:
+                logging.debug(
+                    "Subtitle generation process exited during startup cancellation.",
+                    exc_info=True,
+                )
 
             for stdout_line in iter(self.process.stdout.readline, ""):
                 self.output.emit(stdout_line)
 
             self.process.stdout.close()
             self.return_code = self.process.wait()
-            if self.return_code:
+            if self.return_code and not self.cancelled:
                 raise subprocess.CalledProcessError(self.return_code, self.command)
         except Exception as e:
-            logging.exception("Script execution failed.")
-            self.failure_message = f"Script execution failed: {str(e)}"
-            self.output.emit(self.failure_message)
+            if not self.cancelled:
+                logging.exception("Script execution failed.")
+                self.failure_message = f"Script execution failed: {str(e)}"
+                self.output.emit(self.failure_message)
         finally:
             self.finished.emit()
 
@@ -125,19 +329,50 @@ class Worker(QObject):
         return self.process is not None and self.process.poll() is None
 
     def stop(self):
-        # Terminate the subprocess if it is running
-        if self.process is not None and self.process.poll() is None:
-            self.process.terminate()
+        process = self.process
+        # Record cancellation when Popen has not assigned the process yet so
+        # run() can terminate it immediately after startup.
+        if process is None:
+            self.cancelled = True
+            return
+
+        try:
+            # The child may have exited while its queued finished signal is
+            # still waiting for the GUI thread. Preserve that real outcome.
+            if process.poll() is not None:
+                return
+
+            self.cancelled = True
+            process.terminate()
+        except OSError:
+            logging.debug(
+                "Subtitle generation process exited while cancellation was requested.",
+                exc_info=True,
+            )
 
     def kill(self):
-        if self.process is not None and self.process.poll() is None:
-            self.process.kill()
+        process = self.process
+        if process is None:
+            self.cancelled = True
+            return
+
+        try:
+            if process.poll() is not None:
+                return
+
+            self.cancelled = True
+            process.kill()
+        except OSError:
+            logging.debug(
+                "Subtitle generation process exited before forced shutdown.",
+                exc_info=True,
+            )
 
 class SubtitlesGeneratorGUI(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Subtitles Generator")
-        self.resize(500, 300)
+        self.resize(600, 720)
         self.setWindowIcon(QIcon('./assets/img/icon.png'))
 
         layout = QVBoxLayout()
@@ -164,6 +399,66 @@ class SubtitlesGeneratorGUI(QWidget):
         self.btnSelectOutput = QPushButton("Select Output File")
         self.btnSelectOutput.clicked.connect(self.select_output_file)
         layout.addWidget(self.btnSelectOutput)
+
+        self.transcriptionProfileTitleLabel = QLabel("Transcription Profile")
+        layout.addWidget(self.transcriptionProfileTitleLabel)
+
+        self.transcriptionProfileComboBox = QComboBox()
+        self.transcriptionProfileComboBox.addItems(
+            [PREFERRED_PROFILE_LABEL, COMPATIBILITY_PROFILE_LABEL]
+        )
+        layout.addWidget(self.transcriptionProfileComboBox)
+
+        self.languageTitleLabel = QLabel("Language (Whisper code/name, or auto)")
+        layout.addWidget(self.languageTitleLabel)
+
+        self.languageComboBox = QComboBox()
+        self.languageComboBox.setEditable(True)
+        self.languageComboBox.addItems([DEFAULT_AUDIO_LANGUAGE, "auto"])
+        layout.addWidget(self.languageComboBox)
+
+        self.modelTitleLabel = QLabel("Built-in Whisper Model")
+        layout.addWidget(self.modelTitleLabel)
+
+        self.modelComboBox = QComboBox()
+        self.modelComboBox.setEditable(True)
+        self.modelComboBox.addItems(list(COMMON_BUILT_IN_MODELS))
+        self.modelComboBox.currentTextChanged.connect(self.update_model_resource_guidance)
+        layout.addWidget(self.modelComboBox)
+
+        self.deviceTitleLabel = QLabel("Inference Device")
+        layout.addWidget(self.deviceTitleLabel)
+
+        self.deviceComboBox = QComboBox()
+        self.deviceComboBox.setEditable(True)
+        self.deviceComboBox.addItems(list(SUPPORTED_DEVICE_OPTIONS))
+        layout.addWidget(self.deviceComboBox)
+
+        self.modelResourceGuidanceLabel = QLabel("")
+        if hasattr(self.modelResourceGuidanceLabel, "setWordWrap"):
+            self.modelResourceGuidanceLabel.setWordWrap(True)
+        layout.addWidget(self.modelResourceGuidanceLabel)
+
+        self.transcriptionReadinessStatusLabel = QLabel(
+            "Transcription readiness: Settings have not been checked for this run."
+        )
+        if hasattr(self.transcriptionReadinessStatusLabel, "setWordWrap"):
+            self.transcriptionReadinessStatusLabel.setWordWrap(True)
+        layout.addWidget(self.transcriptionReadinessStatusLabel)
+        self.languageComboBox.currentTextChanged.connect(
+            self.mark_transcription_settings_unchecked
+        )
+        self.modelComboBox.currentTextChanged.connect(
+            self.mark_transcription_settings_unchecked
+        )
+        self.deviceComboBox.currentTextChanged.connect(
+            self.mark_transcription_settings_unchecked
+        )
+
+        self.saveTranscriptionProfileCheckBox = QCheckBox(
+            "Save these transcription settings as the preferred profile after validation"
+        )
+        layout.addWidget(self.saveTranscriptionProfileCheckBox)
 
         self.cleaningModeTitleLabel = QLabel("Cleaning Mode")
         layout.addWidget(self.cleaningModeTitleLabel)
@@ -209,7 +504,36 @@ class SubtitlesGeneratorGUI(QWidget):
         self.lastGenerationSucceeded = None
         self.lastGenerationError = None
 
-        self.appConfig = load_app_config()
+        self.launchRequestCounter = 0
+        self.activeLaunchRequestToken = None
+        self.pendingTranscriptionProfile = None
+        self.launchStage = None
+        self.transcriptionValidationWorker = None
+        self.transcriptionValidationThread = None
+
+        self.appConfigLoadError = None
+        try:
+            self.appConfig = load_app_config()
+        except Exception as e:
+            self.appConfig = {}
+            self.appConfigLoadError = (
+                "Could not load application configuration; using the compatibility "
+                f"profile for this session. {str(e)}"
+            )
+            logging.warning(self.appConfigLoadError)
+            self.logTextEdit.append(self.appConfigLoadError)
+        try:
+            self.preferredTranscriptionProfile = resolve_transcription_profile(
+                self.appConfig.get("preferred_transcription_profile")
+            )
+        except Exception as e:
+            self.preferredTranscriptionProfile = compatibility_transcription_profile()
+            self.appConfigLoadError = (
+                "Could not load the preferred transcription profile; using the "
+                f"compatibility profile for this session. {str(e)}"
+            )
+            logging.warning(self.appConfigLoadError)
+            self.logTextEdit.append(self.appConfigLoadError)
         self.lastInputPath = self.appConfig.get("last_input_path", "")
         self.lastOutputPath = self.appConfig.get("last_output_path", "")
         self.speechbrainDependencyAvailable = is_speechbrain_dependency_available()
@@ -219,6 +543,13 @@ class SubtitlesGeneratorGUI(QWidget):
         self.autoApplyCleaningModeCheckBox.setChecked(self.appConfig.get("auto_apply_cleaning_mode", False))
         self.cleaningModeComboBox.setCurrentText(self.resolve_initial_cleaning_mode())
         self.saveCleaningModeCheckBox.setChecked(False)
+        self.saveTranscriptionProfileCheckBox.setChecked(False)
+        self.transcriptionProfileComboBox.currentTextChanged.connect(
+            self.apply_selected_transcription_profile
+        )
+        self.apply_selected_transcription_profile(PREFERRED_PROFILE_LABEL)
+        if self.appConfigLoadError:
+            self.transcriptionReadinessStatusLabel.setText(self.appConfigLoadError)
         self.update_cleaning_mode_status(self.cleaningModeComboBox.currentText())
 
     def resolve_initial_cleaning_mode(self):
@@ -229,6 +560,48 @@ class SubtitlesGeneratorGUI(QWidget):
             return saved_mode
 
         return DEFAULT_CLEANING_MODE
+
+    def selected_base_transcription_profile(self):
+        if self.transcriptionProfileComboBox.currentText() == COMPATIBILITY_PROFILE_LABEL:
+            return compatibility_transcription_profile()
+        return self.preferredTranscriptionProfile
+
+    def apply_selected_transcription_profile(self, selected_profile_label):
+        if selected_profile_label == COMPATIBILITY_PROFILE_LABEL:
+            profile = compatibility_transcription_profile()
+        else:
+            profile = self.preferredTranscriptionProfile
+
+        self.languageComboBox.setCurrentText(profile.language)
+        self.modelComboBox.setCurrentText(profile.model)
+        self.deviceComboBox.setCurrentText(profile.device)
+        self.transcriptionReadinessStatusLabel.setText(
+            "Transcription readiness: Settings have not been checked for this run."
+        )
+        self.update_model_resource_guidance(profile.model)
+
+    def selected_transcription_profile(self):
+        return resolve_transcription_profile(
+            self.selected_base_transcription_profile(),
+            model=self.modelComboBox.currentText(),
+            device=self.deviceComboBox.currentText(),
+            language=self.languageComboBox.currentText(),
+        )
+
+    def update_model_resource_guidance(self, selected_model):
+        self.modelResourceGuidanceLabel.setText(
+            model_resource_guidance(selected_model)
+        )
+
+    def mark_transcription_settings_unchecked(self, _selected_value):
+        if getattr(self, "launchStage", None) not in {
+            "transcription-readiness",
+            "speechbrain-readiness",
+            "generation",
+        }:
+            self.transcriptionReadinessStatusLabel.setText(
+                "Transcription readiness: Settings have not been checked for this run."
+            )
 
     def update_app_config_safely(self, app_config_updates, error_prefix=None, show_in_log=False):
         try:
@@ -264,7 +637,10 @@ class SubtitlesGeneratorGUI(QWidget):
                 "Off uses the normalized working WAV without additional cleaning."
             )
 
-    def build_command(self):
+    def build_command(self, profile=None):
+        effective_profile = resolve_transcription_profile(
+            profile if profile is not None else self.selected_transcription_profile()
+        )
         command = [
             sys.executable,
             "main.py",
@@ -276,6 +652,8 @@ class SubtitlesGeneratorGUI(QWidget):
             "30s",
             "--cleaning-mode",
             self.cleaningModeComboBox.currentText(),
+            "--transcription-profile-json",
+            effective_profile.to_json(),
         ]
 
         return command
@@ -298,6 +676,17 @@ class SubtitlesGeneratorGUI(QWidget):
             error_prefix="Could not save preferred cleaning settings.",
             show_in_log=True,
         )
+
+    def persist_preferred_transcription_profile(self, profile):
+        resolved_profile = resolve_transcription_profile(profile)
+        persisted = self.update_app_config_safely(
+            {"preferred_transcription_profile": resolved_profile.to_dict()},
+            error_prefix="Could not save preferred transcription profile.",
+            show_in_log=True,
+        )
+        if persisted:
+            self.preferredTranscriptionProfile = resolved_profile
+        return persisted
 
     def validate_selected_cleaning_mode(self):
         selected_mode = self.cleaningModeComboBox.currentText()
@@ -327,6 +716,11 @@ class SubtitlesGeneratorGUI(QWidget):
             self.cleaningModeComboBox,
             self.autoApplyCleaningModeCheckBox,
             self.saveCleaningModeCheckBox,
+            self.transcriptionProfileComboBox,
+            self.languageComboBox,
+            self.modelComboBox,
+            self.deviceComboBox,
+            self.saveTranscriptionProfileCheckBox,
         ):
             if hasattr(control, "setDisabled"):
                 control.setDisabled(disabled)
@@ -343,32 +737,118 @@ class SubtitlesGeneratorGUI(QWidget):
         thread.start()
         return thread
 
-    def start_speechbrain_runtime_validation(self):
+    def start_transcription_runtime_validation(self, request_token, profile):
+        self.launchStage = "transcription-readiness"
+        self.logTextEdit.append("Checking transcription settings and runtime readiness...")
+        self.transcriptionReadinessStatusLabel.setText(
+            "Transcription readiness: Checking model, language, and device without loading a model..."
+        )
+        self.generationStatusLabel.setText("Generation status: Checking readiness")
+        self.set_execution_controls_disabled(True)
+        self.btnCancelScript.show()
+
+        self.transcriptionValidationWorker = TranscriptionRuntimeValidationWorker(
+            request_token,
+            profile,
+        )
+        self.transcriptionValidationWorker.finished.connect(
+            self.transcription_runtime_validation_finished
+        )
+        self.transcriptionValidationThread = self.start_qthread_worker(
+            self.transcriptionValidationWorker,
+            self.transcriptionValidationWorker.finished,
+        )
+
+    def transcription_runtime_validation_finished(
+        self,
+        request_token,
+        is_ready,
+        message,
+    ):
+        if (
+            self.isClosing
+            or request_token != self.activeLaunchRequestToken
+            or self.launchStage != "transcription-readiness"
+        ):
+            return
+
+        self.transcriptionValidationWorker = None
+        self.transcriptionValidationThread = None
+
+        if not is_ready:
+            failure_message = f"Transcription settings are not ready: {message}"
+            self.logTextEdit.append(failure_message)
+            self.transcriptionReadinessStatusLabel.setText(failure_message)
+            self.generationStatusLabel.setText("Generation status: Readiness failed")
+            self.activeLaunchRequestToken = None
+            self.pendingTranscriptionProfile = None
+            self.launchStage = None
+            self.set_execution_controls_disabled(False)
+            self.btnCancelScript.hide()
+            return
+
+        self.logTextEdit.append(f"Transcription settings are ready. {message}")
+        self.transcriptionReadinessStatusLabel.setText(
+            f"Transcription readiness: Ready. {message}"
+        )
+
+        if self.should_validate_speechbrain_runtime_before_launch():
+            self.start_speechbrain_runtime_validation(request_token)
+            return
+
+        self.start_script_execution(request_token)
+
+    def start_speechbrain_runtime_validation(self, request_token=None):
+        if request_token is None:
+            request_token = self.activeLaunchRequestToken
+        self.launchStage = "speechbrain-readiness"
         self.logTextEdit.append("Validating SpeechBrain enhancement availability...")
         self.cleaningModeStatusLabel.setText(
             "Validating SpeechBrain enhancement runtime readiness. The first run may download model assets.\n"
             + CLEANING_PERFORMANCE_WARNING
         )
         self.set_execution_controls_disabled(True)
-        self.btnCancelScript.hide()
+        self.btnCancelScript.show()
 
         self.speechbrainValidationWorker = SpeechBrainRuntimeValidationWorker()
-        self.speechbrainValidationWorker.finished.connect(self.speechbrain_runtime_validation_finished)
+        self.speechbrainValidationWorker.finished.connect(
+            lambda is_ready, message, token=request_token:
+                self.speechbrain_runtime_validation_finished(is_ready, message, token)
+        )
         self.speechbrainValidationThread = self.start_qthread_worker(
             self.speechbrainValidationWorker,
             self.speechbrainValidationWorker.finished,
         )
 
-    def speechbrain_runtime_validation_finished(self, is_ready, message):
+    def speechbrain_runtime_validation_finished(
+        self,
+        is_ready,
+        message,
+        request_token=None,
+    ):
+        if request_token is None:
+            request_token = self.activeLaunchRequestToken
+        if self.isClosing:
+            self.speechbrainValidationWorker = None
+            self.speechbrainValidationThread = None
+            return
+        if (
+            request_token != self.activeLaunchRequestToken
+            or self.launchStage != "speechbrain-readiness"
+        ):
+            return
+
+
         self.speechbrainValidationWorker = None
         self.speechbrainValidationThread = None
-
-        if self.isClosing:
-            return
 
         if not is_ready:
             self.logTextEdit.append(message)
             self.cleaningModeStatusLabel.setText(f"{message}\n" + CLEANING_PERFORMANCE_WARNING)
+            self.generationStatusLabel.setText("Generation status: Readiness failed")
+            self.activeLaunchRequestToken = None
+            self.pendingTranscriptionProfile = None
+            self.launchStage = None
             self.set_execution_controls_disabled(False)
             self.btnCancelScript.hide()
             return
@@ -378,7 +858,7 @@ class SubtitlesGeneratorGUI(QWidget):
             "SpeechBrain enhancement runtime is ready.\n"
             + CLEANING_PERFORMANCE_WARNING
         )
-        self.start_script_execution()
+        self.start_script_execution(request_token)
 
     def select_file(self):
         # File selection dialog
@@ -408,6 +888,10 @@ class SubtitlesGeneratorGUI(QWidget):
         if self.speechbrainValidationThread is None:
             return
 
+        if self.speechbrainValidationWorker is not None and hasattr(
+            self.speechbrainValidationWorker, "cancel"
+        ):
+            self.speechbrainValidationWorker.cancel()
         if hasattr(self.speechbrainValidationThread, "requestInterruption"):
             self.speechbrainValidationThread.requestInterruption()
         self.speechbrainValidationThread.quit()
@@ -424,8 +908,43 @@ class SubtitlesGeneratorGUI(QWidget):
         self.speechbrainValidationWorker = None
         self.speechbrainValidationThread = None
 
+    def stop_transcription_runtime_validation(self):
+        if self.transcriptionValidationThread is None:
+            return
+
+        if self.transcriptionValidationWorker is not None and hasattr(
+            self.transcriptionValidationWorker, "cancel"
+        ):
+            self.transcriptionValidationWorker.cancel()
+        if hasattr(self.transcriptionValidationThread, "requestInterruption"):
+            self.transcriptionValidationThread.requestInterruption()
+        self.transcriptionValidationThread.quit()
+        stopped = self.transcriptionValidationThread.wait(
+            TRANSCRIPTION_VALIDATION_SHUTDOWN_TIMEOUT_MS
+        )
+        if stopped is False:
+            logging.warning(
+                "Transcription runtime validation did not stop within "
+                f"{TRANSCRIPTION_VALIDATION_SHUTDOWN_TIMEOUT_MS}ms; terminating validation thread."
+            )
+            if hasattr(self.transcriptionValidationThread, "terminate"):
+                self.transcriptionValidationThread.terminate()
+                self.transcriptionValidationThread.wait(
+                    TRANSCRIPTION_VALIDATION_SHUTDOWN_TIMEOUT_MS
+                )
+
+        self.transcriptionValidationWorker = None
+        self.transcriptionValidationThread = None
+
     def closeEvent(self, event):
-        if hasattr(self, 'worker') and self.worker.is_running():
+        generation_is_active = (
+            hasattr(self, "worker")
+            and (
+                self.worker.is_running()
+                or getattr(self, "launchStage", None) == "generation"
+            )
+        )
+        if generation_is_active:
             reply = QMessageBox.question(self, 'Message',
                                         "Are you sure to quit? The running process will be stopped.",
                                         QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
@@ -450,27 +969,36 @@ class SubtitlesGeneratorGUI(QWidget):
                 return
 
         self.isClosing = True
+        self.activeLaunchRequestToken = None
+        self.launchStage = None
+        self.stop_transcription_runtime_validation()
         self.stop_speechbrain_runtime_validation()
         self.persist_runtime_preferences()
         super().closeEvent(event)
 
-    def start_script_execution(self):
+    def start_script_execution(self, request_token=None):
+        if request_token is not None and request_token != self.activeLaunchRequestToken:
+            return
+        profile = self.pendingTranscriptionProfile or self.selected_transcription_profile()
         self.persist_runtime_preferences()
 
         if self.saveCleaningModeCheckBox.isChecked():
             self.persist_preferred_cleaning_mode()
+        if self.saveTranscriptionProfileCheckBox.isChecked():
+            self.persist_preferred_transcription_profile(profile)
 
         self.logTextEdit.append("Running script...")
         self.lastGenerationSucceeded = None
         self.lastGenerationError = None
         self.generationStatusLabel.setText("Generation status: Running")
+        self.launchStage = "generation"
 
         # Disable the run button and show the cancel button
         self.set_execution_controls_disabled(True)
         self.btnCancelScript.show()
 
         # Prepare and start the script execution thread
-        command = self.build_command()
+        command = self.build_command(profile)
         self.worker = Worker(command)
         self.worker.output.connect(self.logTextEdit.append)
         self.worker.finished.connect(self.script_finished)
@@ -485,8 +1013,17 @@ class SubtitlesGeneratorGUI(QWidget):
         # Clear the log text edit and initialize it back
         self.logTextEdit.clear()
 
+        try:
+            selected_profile = self.selected_transcription_profile()
+        except Exception as e:
+            self.logTextEdit.append(f"Invalid transcription profile: {str(e)}")
+            return
+
         if not self.outputPath or self.outputPathIsDefault:
-            self.outputPath = build_default_output_path(self.selectedFile)
+            self.outputPath = build_default_output_path(
+                self.selectedFile,
+                language_code=output_language_label(selected_profile.language),
+            )
             self.outputPathIsDefault = True
             self.outputPathLabel.setText(f"Output File: {self.outputPath} (default)")
             self.outputSelectionWarningLabel.setText(
@@ -501,19 +1038,50 @@ class SubtitlesGeneratorGUI(QWidget):
         if not self.validate_selected_cleaning_mode():
             return
 
-        if self.should_validate_speechbrain_runtime_before_launch():
-            self.start_speechbrain_runtime_validation()
-            return
-
-        self.start_script_execution()
+        self.launchRequestCounter += 1
+        self.activeLaunchRequestToken = self.launchRequestCounter
+        self.pendingTranscriptionProfile = selected_profile
+        self.start_transcription_runtime_validation(
+            self.activeLaunchRequestToken,
+            selected_profile,
+        )
 
     def cancel_script(self):
-        # Stop the script execution
-        self.worker.stop()
+        if self.launchStage == "transcription-readiness":
+            self.activeLaunchRequestToken = None
+            self.launchStage = None
+            self.pendingTranscriptionProfile = None
+            self.stop_transcription_runtime_validation()
+            self.logTextEdit.append("Transcription readiness check cancelled.")
+            self.transcriptionReadinessStatusLabel.setText(
+                "Transcription readiness: Cancelled."
+            )
+            self.generationStatusLabel.setText("Generation status: Cancelled before launch")
+            self.set_execution_controls_disabled(False)
+            self.btnCancelScript.hide()
+            return
+
+        if self.launchStage == "speechbrain-readiness":
+            self.activeLaunchRequestToken = None
+            self.launchStage = None
+            self.pendingTranscriptionProfile = None
+            self.stop_speechbrain_runtime_validation()
+            self.logTextEdit.append("SpeechBrain readiness check cancelled.")
+            self.generationStatusLabel.setText("Generation status: Cancelled before launch")
+            self.set_execution_controls_disabled(False)
+            self.btnCancelScript.hide()
+            return
+
+        if hasattr(self, "worker"):
+            self.worker.stop()
 
     def script_finished(self):
         failure_message = getattr(self.worker, "failure_message", None)
-        if failure_message:
+        if getattr(self.worker, "cancelled", False):
+            self.lastGenerationSucceeded = False
+            self.lastGenerationError = None
+            self.generationStatusLabel.setText("Generation status: Cancelled")
+        elif failure_message:
             self.lastGenerationSucceeded = False
             self.lastGenerationError = failure_message
             self.generationStatusLabel.setText(f"Generation status: Failed. {failure_message}")
@@ -523,6 +1091,9 @@ class SubtitlesGeneratorGUI(QWidget):
             self.generationStatusLabel.setText("Generation status: Completed successfully")
 
         # Re-enable the run button and hide the cancel button
+        self.activeLaunchRequestToken = None
+        self.pendingTranscriptionProfile = None
+        self.launchStage = None
         self.set_execution_controls_disabled(False)
         self.btnCancelScript.hide()
 

@@ -19,7 +19,9 @@ from transcription import (
     TranscriptionWord,
     WhisperTimestampedTranscriber,
     normalize_provider_transcription,
+    resolve_whisper_language,
     runtime_device_is_available,
+    validate_model_language_compatibility,
 )
 
 
@@ -71,7 +73,7 @@ def test_model_spec_preserves_tiny_and_auto_defaults():
 
 
 def test_model_spec_validates_and_normalizes_configuration():
-    assert ModelSpec(name=" base.en ", device=" CUDA ") == ModelSpec(
+    assert ModelSpec(name=" BASE.EN ", device=" CUDA ") == ModelSpec(
         name="base.en", device="cuda"
     )
 
@@ -79,6 +81,77 @@ def test_model_spec_validates_and_normalizes_configuration():
         ModelSpec(name=" ")
     with pytest.raises(TranscriptionConfigurationError, match="Unsupported Whisper device"):
         ModelSpec(device="tpu")
+
+
+def test_resolve_whisper_language_distinguishes_omitted_and_explicit_auto():
+    provider = SimpleNamespace(
+        tokenizer=SimpleNamespace(
+            LANGUAGES={"en": "english", "es": "spanish"},
+            TO_LANGUAGE_CODE={"english": "en", "spanish": "es"},
+        )
+    )
+
+    assert resolve_whisper_language(provider, None) == "en"
+    assert resolve_whisper_language(provider, " AUTO ") is None
+    assert resolve_whisper_language(provider, " Spanish ") == "es"
+    assert resolve_whisper_language(provider, "ES") == "es"
+
+
+def test_resolve_whisper_language_rejects_invalid_values_before_provider_use():
+    provider = SimpleNamespace(
+        tokenizer=SimpleNamespace(
+            LANGUAGES={"en": "english"},
+            TO_LANGUAGE_CODE={"english": "en"},
+        )
+    )
+
+    for invalid in ("", "klingon", 42):
+        with pytest.raises(
+            TranscriptionConfigurationError,
+            match="Audio language|Unsupported audio language",
+        ):
+            resolve_whisper_language(provider, invalid)
+
+
+def test_resolve_whisper_language_supports_codes_for_compatible_provider_without_registry():
+    provider = SimpleNamespace()
+
+    assert resolve_whisper_language(provider, "pt") == "pt"
+    assert resolve_whisper_language(provider, "yue") == "yue"
+    with pytest.raises(
+        TranscriptionConfigurationError,
+        match="two- or three-letter language code",
+    ):
+        resolve_whisper_language(provider, "portuguese")
+
+
+def test_validate_model_language_compatibility_rejects_only_explicit_non_english_for_en_model():
+    validate_model_language_compatibility(ModelSpec(name="tiny.en"), "en")
+    validate_model_language_compatibility(ModelSpec(name="tiny.en"), None)
+    validate_model_language_compatibility(ModelSpec(name="small"), "es")
+
+    with pytest.raises(
+        TranscriptionConfigurationError,
+        match="English-only Whisper model 'tiny.en'.*explicit language 'es'",
+    ):
+        validate_model_language_compatibility(ModelSpec(name="tiny.en"), "es")
+
+
+def test_transcriber_rejects_english_model_language_conflict_before_loading():
+    provider = FakeWhisperProvider(available_models=("tiny.en",))
+    transcriber = WhisperTimestampedTranscriber(
+        provider,
+        ModelSpec(name="tiny.en", device="auto"),
+    )
+
+    with pytest.raises(
+        TranscriptionConfigurationError,
+        match="English-only Whisper model 'tiny.en'",
+    ):
+        transcriber.transcribe("audio.wav", language="es")
+
+    assert provider.load_model_calls == []
+    assert provider.load_audio_calls == []
 
 
 def test_canonical_contract_is_immutable_and_json_round_trips():

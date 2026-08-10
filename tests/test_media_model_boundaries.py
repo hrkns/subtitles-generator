@@ -408,6 +408,57 @@ def test_resolve_cleaning_mode_rejects_unknown_modes():
         process_input_module.resolve_cleaning_mode("nope")
 
 
+@pytest.mark.parametrize(
+    "settings_key",
+    ["basic_strategy_settings", "speechbrain_strategy_settings"],
+)
+@pytest.mark.parametrize(
+    "error_type",
+    [
+        process_input_module.AppConfigError,
+        process_input_module.TranscriptionProfileError,
+    ],
+)
+def test_cleaning_strategy_settings_use_built_in_defaults_when_config_is_invalid(
+    monkeypatch,
+    caplog,
+    settings_key,
+    error_type,
+):
+    monkeypatch.setattr(
+        process_input_module,
+        "load_cleaning_settings",
+        lambda: (_ for _ in ()).throw(error_type("invalid app config")),
+    )
+
+    with caplog.at_level(logging.WARNING):
+        settings = process_input_module.load_cleaning_strategy_settings(
+            settings_key
+        )
+
+    assert settings == process_input_module.APP_CONFIG_DEFAULTS[settings_key]
+    assert settings is not process_input_module.APP_CONFIG_DEFAULTS[settings_key]
+    assert "using built-in" in caplog.text
+    assert "was not modified" in caplog.text
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, ValueError])
+def test_cleaning_strategy_settings_do_not_hide_unexpected_loader_errors(
+    monkeypatch,
+    error_type,
+):
+    monkeypatch.setattr(
+        process_input_module,
+        "load_cleaning_settings",
+        lambda: (_ for _ in ()).throw(error_type("unexpected loader bug")),
+    )
+
+    with pytest.raises(error_type, match="unexpected loader bug"):
+        process_input_module.load_cleaning_strategy_settings(
+            "basic_strategy_settings"
+        )
+
+
 @pytest.mark.parametrize("preselect_saved_cleaning_mode", [False, True])
 def test_persist_default_cleaning_mode_saves_requested_mode_without_changing_preselect_setting(
     monkeypatch,
@@ -776,26 +827,115 @@ def test_prepare_transcription_audio_applies_cleaning_after_working_audio_creati
     calls = {}
     working_audio = object()
     cleaned_audio = object()
+    strategy_settings = {"future": "setting"}
 
     def fake_prepare_working_audio(input_path):
         calls["prepare_working_audio"] = input_path
         return "working.wav", working_audio
 
-    def fake_apply_audio_cleaning(working_audio_path, cleaning_mode=None, received_audio=None, already_resolved=False):
-        calls["apply_audio_cleaning"] = (working_audio_path, cleaning_mode, received_audio, already_resolved)
+    def fake_apply_audio_cleaning(
+        working_audio_path,
+        cleaning_mode=None,
+        received_audio=None,
+        already_resolved=False,
+        strategy_settings=None,
+    ):
+        calls["apply_audio_cleaning"] = (
+            working_audio_path,
+            cleaning_mode,
+            received_audio,
+            already_resolved,
+            strategy_settings,
+        )
         return "cleaned.wav", cleaned_audio
 
     monkeypatch.setattr(process_input_module, "prepare_working_audio", fake_prepare_working_audio)
     monkeypatch.setattr(process_input_module, "apply_audio_cleaning", fake_apply_audio_cleaning)
 
-    prepared_audio_path, prepared_audio = process_input_module.prepare_transcription_audio("input.wav", "basic")
+    prepared_audio_path, prepared_audio = process_input_module.prepare_transcription_audio(
+        "input.wav",
+        "basic",
+        strategy_settings=strategy_settings,
+    )
 
     assert prepared_audio_path == "cleaned.wav"
     assert prepared_audio is cleaned_audio
     assert calls == {
         "prepare_working_audio": "input.wav",
-        "apply_audio_cleaning": ("working.wav", "basic", working_audio, False),
+        "apply_audio_cleaning": (
+            "working.wav",
+            "basic",
+            working_audio,
+            False,
+            strategy_settings,
+        ),
     }
+
+
+@pytest.mark.parametrize("cleaning_mode", ["basic", "speechbrain"])
+def test_apply_audio_cleaning_forwards_provided_strategy_settings(
+    tmp_path,
+    monkeypatch,
+    cleaning_mode,
+):
+    monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_path}{os.sep}")
+    strategy_settings = {"source": "built-in-defaults"}
+    working_audio = object()
+    cleaned_audio = object()
+    calls = {}
+
+    if cleaning_mode == "basic":
+        def fake_apply_basic(
+            input_audio,
+            output_path,
+            output_format=process_input_module.WORKING_AUDIO_FORMAT,
+            strategy_settings=None,
+        ):
+            calls["apply"] = (input_audio, output_path, strategy_settings)
+
+        monkeypatch.setattr(
+            process_input_module,
+            "apply_basic_audio_cleaning",
+            fake_apply_basic,
+        )
+    else:
+        def fake_apply_speechbrain(
+            input_path,
+            output_path,
+            strategy_settings=None,
+        ):
+            calls["apply"] = (input_path, output_path, strategy_settings)
+
+        monkeypatch.setattr(
+            process_input_module,
+            "apply_speechbrain_audio_cleaning",
+            fake_apply_speechbrain,
+        )
+
+    monkeypatch.setattr(
+        process_input_module,
+        "validate_audio_file",
+        lambda _path: cleaned_audio,
+    )
+
+    cleaned_path, validated_audio = process_input_module.apply_audio_cleaning(
+        "working.wav",
+        cleaning_mode,
+        working_audio,
+        already_resolved=True,
+        strategy_settings=strategy_settings,
+    )
+
+    expected_path = os.path.join(
+        process_input_module.TMP_DIR,
+        process_input_module.PREPROCESSED_AUDIO_FILENAME_TEMPLATE.format(
+            cleaning_mode
+        ),
+    )
+    expected_input = working_audio if cleaning_mode == "basic" else "working.wav"
+    assert calls["apply"] == (expected_input, expected_path, strategy_settings)
+    assert cleaned_path == expected_path
+    assert validated_audio is cleaned_audio
 
 
 def test_apply_audio_cleaning_uses_already_resolved_mode_without_resolving(monkeypatch):
