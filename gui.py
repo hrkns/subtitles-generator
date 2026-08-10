@@ -8,9 +8,11 @@ import time
 from pathlib import Path
 from threading import Lock
 from PyQt5.QtGui import QIcon
-from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QPushButton, QTextEdit, QLabel, QFileDialog, QMessageBox, QComboBox, QCheckBox
+from PyQt5.QtWidgets import QApplication, QWidget, QVBoxLayout, QPushButton, QTextEdit, QLabel, QFileDialog, QMessageBox, QComboBox, QCheckBox, QScrollArea
 from PyQt5.QtCore import pyqtSignal, QObject, QThread
+from config import RETAINED_RUNS_DIR
 from modules import (
+    GenerationArtifactStore,
     READINESS_RESULT_PREFIX,
     SUPPORTED_DEVICE_OPTIONS,
     TranscriptionProfile,
@@ -54,6 +56,12 @@ DEFAULT_OUTPUT_WARNING = (
     "<selected-language>_<timestamp>.srt will be generated in the same folder "
     "as the input file, based on the selected transcription language."
 )
+
+
+def retained_run_store():
+    """Return the local retained-run store without loading transcription code."""
+
+    return GenerationArtifactStore(RETAINED_RUNS_DIR)
 
 
 def build_default_output_path(input_path, language_code=DEFAULT_AUDIO_LANGUAGE, timestamp_ms=None):
@@ -479,6 +487,33 @@ class SubtitlesGeneratorGUI(QWidget):
         self.saveCleaningModeCheckBox = QCheckBox("Save selected cleaning mode as default for future runs")
         layout.addWidget(self.saveCleaningModeCheckBox)
 
+        self.retainRunCheckBox = QCheckBox(
+            "Retain this run's reproducible artifacts (source media is not copied)"
+        )
+        layout.addWidget(self.retainRunCheckBox)
+
+        self.retainedRunsTitleLabel = QLabel("Retained Runs")
+        layout.addWidget(self.retainedRunsTitleLabel)
+
+        self.retainedRunsComboBox = QComboBox()
+        layout.addWidget(self.retainedRunsComboBox)
+
+        self.btnRefreshRetainedRuns = QPushButton("Refresh Retained Runs")
+        self.btnRefreshRetainedRuns.clicked.connect(self.refresh_retained_runs)
+        layout.addWidget(self.btnRefreshRetainedRuns)
+
+        self.btnInspectRetainedRun = QPushButton("Inspect Selected Run")
+        self.btnInspectRetainedRun.clicked.connect(self.inspect_selected_retained_run)
+        layout.addWidget(self.btnInspectRetainedRun)
+
+        self.btnViewRetainedDraft = QPushButton("View Immutable Draft")
+        self.btnViewRetainedDraft.clicked.connect(self.view_selected_retained_draft)
+        layout.addWidget(self.btnViewRetainedDraft)
+
+        self.btnDeleteRetainedRun = QPushButton("Delete Selected Run")
+        self.btnDeleteRetainedRun.clicked.connect(self.delete_selected_retained_run)
+        layout.addWidget(self.btnDeleteRetainedRun)
+
         self.logTextEdit = QTextEdit()
         layout.addWidget(self.logTextEdit)
 
@@ -496,7 +531,14 @@ class SubtitlesGeneratorGUI(QWidget):
         self.btnCancelScript.hide()  # Initially hidden
         layout.addWidget(self.btnCancelScript)
 
-        self.setLayout(layout)
+        self.contentWidget = QWidget()
+        self.contentWidget.setLayout(layout)
+        self.scrollArea = QScrollArea()
+        self.scrollArea.setWidgetResizable(True)
+        self.scrollArea.setWidget(self.contentWidget)
+        windowLayout = QVBoxLayout()
+        windowLayout.addWidget(self.scrollArea)
+        self.setLayout(windowLayout)
 
         self.outputPath = ""
         self.outputPathIsDefault = False
@@ -544,6 +586,7 @@ class SubtitlesGeneratorGUI(QWidget):
         self.cleaningModeComboBox.setCurrentText(self.resolve_initial_cleaning_mode())
         self.saveCleaningModeCheckBox.setChecked(False)
         self.saveTranscriptionProfileCheckBox.setChecked(False)
+        self.retainRunCheckBox.setChecked(False)
         self.transcriptionProfileComboBox.currentTextChanged.connect(
             self.apply_selected_transcription_profile
         )
@@ -656,7 +699,101 @@ class SubtitlesGeneratorGUI(QWidget):
             effective_profile.to_json(),
         ]
 
+        if self.retainRunCheckBox.isChecked():
+            command.append("--retain-run")
+
         return command
+
+    def selected_retained_run_id(self):
+        return self.retainedRunsComboBox.currentText().strip()
+
+    def refresh_retained_runs(self):
+        """Refresh the local retained-run list without initializing a model."""
+
+        try:
+            summaries = retained_run_store().list_runs()
+        except Exception as error:
+            self.logTextEdit.append(
+                f"Could not list retained runs: {str(error)}"
+            )
+            return False
+
+        self.retainedRunsComboBox.clear()
+        self.retainedRunsComboBox.addItems(
+            [summary.run_id for summary in summaries]
+        )
+        if not summaries:
+            self.logTextEdit.append("No retained runs were found.")
+        else:
+            self.logTextEdit.append(
+                f"Found {len(summaries)} retained run(s). Select one to inspect, view, or delete."
+            )
+            for summary in summaries:
+                detail = (
+                    f"{summary.run_id}: {summary.state}; source={summary.source_path or 'unknown'}"
+                )
+                if summary.error:
+                    detail += f"; error={summary.error}"
+                self.logTextEdit.append(detail)
+        return True
+
+    def inspect_selected_retained_run(self):
+        run_id = self.selected_retained_run_id()
+        if not run_id:
+            self.logTextEdit.append("Select a retained run to inspect.")
+            return False
+        try:
+            details = retained_run_store().inspect_run_details(run_id)
+        except Exception as error:
+            self.logTextEdit.append(
+                f"Could not inspect retained run '{run_id}': {str(error)}"
+            )
+            return False
+        self.logTextEdit.append(
+            json.dumps(details, ensure_ascii=False, indent=2, sort_keys=True)
+        )
+        return True
+
+    def view_selected_retained_draft(self):
+        run_id = self.selected_retained_run_id()
+        if not run_id:
+            self.logTextEdit.append("Select a retained run to view its draft.")
+            return False
+        try:
+            draft = retained_run_store().read_immutable_draft(run_id)
+        except Exception as error:
+            self.logTextEdit.append(
+                f"Could not view retained draft for '{run_id}': {str(error)}"
+            )
+            return False
+        self.logTextEdit.append(f"Immutable generated draft for {run_id}:")
+        self.logTextEdit.append(draft)
+        return True
+
+    def delete_selected_retained_run(self):
+        run_id = self.selected_retained_run_id()
+        if not run_id:
+            self.logTextEdit.append("Select a retained run to delete.")
+            return False
+        reply = QMessageBox.question(
+            self,
+            "Delete Retained Run",
+            f"Permanently delete retained run {run_id}? This cannot be undone.",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
+            return False
+        try:
+            retained_run_store().delete_run(run_id)
+        except Exception as error:
+            self.logTextEdit.append(
+                f"Could not delete retained run '{run_id}': {str(error)}"
+            )
+            return False
+        self.logTextEdit.append(f"Deleted retained run {run_id}.")
+        self.refresh_retained_runs()
+        return True
 
     def persist_runtime_preferences(self):
         return self.update_app_config_safely(
@@ -721,6 +858,12 @@ class SubtitlesGeneratorGUI(QWidget):
             self.modelComboBox,
             self.deviceComboBox,
             self.saveTranscriptionProfileCheckBox,
+            self.retainRunCheckBox,
+            self.retainedRunsComboBox,
+            self.btnRefreshRetainedRuns,
+            self.btnInspectRetainedRun,
+            self.btnViewRetainedDraft,
+            self.btnDeleteRetainedRun,
         ):
             if hasattr(control, "setDisabled"):
                 control.setDisabled(disabled)
@@ -1094,6 +1237,7 @@ class SubtitlesGeneratorGUI(QWidget):
         self.activeLaunchRequestToken = None
         self.pendingTranscriptionProfile = None
         self.launchStage = None
+        self.retainRunCheckBox.setChecked(False)
         self.set_execution_controls_disabled(False)
         self.btnCancelScript.hide()
 

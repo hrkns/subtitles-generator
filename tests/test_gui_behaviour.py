@@ -1,4 +1,5 @@
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -151,6 +152,46 @@ class FakeWorkerForGui:
 
     def is_running(self):
         return False
+
+
+class FakeRetainedRunStore:
+    def __init__(
+        self,
+        summaries=(),
+        *,
+        manifests=None,
+        drafts=None,
+        failures=None,
+    ):
+        self.summaries = list(summaries)
+        self.manifests = dict(manifests or {})
+        self.drafts = dict(drafts or {})
+        self.failures = dict(failures or {})
+        self.calls = []
+
+    def _record_or_raise(self, operation, run_id=None):
+        self.calls.append((operation, run_id))
+        error = self.failures.get(operation)
+        if error is not None:
+            raise error
+
+    def list_runs(self):
+        self._record_or_raise("list_runs")
+        return tuple(self.summaries)
+
+    def inspect_run_details(self, run_id):
+        self._record_or_raise("inspect_run", run_id)
+        return self.manifests[run_id]
+
+    def read_immutable_draft(self, run_id):
+        self._record_or_raise("read_immutable_draft", run_id)
+        return self.drafts[run_id]
+
+    def delete_run(self, run_id):
+        self._record_or_raise("delete_run", run_id)
+        self.summaries = [
+            summary for summary in self.summaries if summary.run_id != run_id
+        ]
 
 
 def build_app_config(**overrides):
@@ -520,6 +561,205 @@ def test_build_command_uses_current_controls_as_one_run_overrides(monkeypatch):
     assert "--model" not in command
     assert "--device" not in command
     assert widget.preferredTranscriptionProfile.to_dict() == COMPATIBILITY_PROFILE
+
+
+def test_retained_artifacts_are_an_explicit_non_persisted_run_option(monkeypatch):
+    widget, updates = create_widget(
+        monkeypatch,
+        {"retain_run": True},
+    )
+    widget.selectedFile = "/tmp/input.mp3"
+    widget.outputPath = "/tmp/output.srt"
+
+    assert widget.retainRunCheckBox.isChecked() is False
+    assert "--retain-run" not in widget.build_command()
+
+    widget.retainRunCheckBox.setChecked(True)
+    retained_command = widget.build_command()
+
+    assert retained_command[-1] == "--retain-run"
+    assert retained_command.count("--retain-run") == 1
+
+    assert widget.persist_runtime_preferences() is True
+    assert updates == [
+        {
+            "last_input_path": "",
+            "last_output_path": "",
+            "auto_apply_cleaning_mode": False,
+        }
+    ]
+    assert all(
+        "retain" not in setting_name
+        for update in updates
+        for setting_name in update
+    )
+
+
+def test_retained_run_controls_list_inspect_and_view_unicode_draft(monkeypatch):
+    summaries = (
+        SimpleNamespace(
+            run_id="20260810T120000000000Z-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            state="complete",
+            source_path="C:/Música/entrevista.wav",
+            error=None,
+        ),
+        SimpleNamespace(
+            run_id="20260810T110000000000Z-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            state="failed",
+            source_path=None,
+            error="decoder stopped",
+        ),
+    )
+    selected_id = summaries[0].run_id
+    details = {
+        "manifest": {
+            "schema_version": 1,
+            "run_id": selected_id,
+            "state": "complete",
+            "source": {"path": "C:/Música/entrevista.wav"},
+        },
+        "settings": {
+            "schema_version": 1,
+            "effective": {"model": {"name": "small", "device": "cpu"}},
+        },
+        "versions": {"schema_version": 1, "application": {"version": "0.1.1"}},
+        "raw_transcript": {"segments": [{"text": "¡Qué precisión!"}]},
+    }
+    draft = "1\n00:00:00,000 --> 00:00:01,000\n¡Qué precisión! 日本語\n"
+    store = FakeRetainedRunStore(
+        summaries,
+        manifests={selected_id: details},
+        drafts={selected_id: draft},
+    )
+    monkeypatch.setattr(gui, "retained_run_store", lambda: store)
+    widget, _updates = create_widget(monkeypatch)
+
+    assert widget.refresh_retained_runs() is True
+    assert [
+        widget.retainedRunsComboBox.itemText(index)
+        for index in range(widget.retainedRunsComboBox.count())
+    ] == [summary.run_id for summary in summaries]
+    assert (
+        f"{selected_id}: complete; source=C:/Música/entrevista.wav"
+        in widget.logTextEdit.lines
+    )
+    assert (
+        f"{summaries[1].run_id}: failed; source=unknown; error=decoder stopped"
+        in widget.logTextEdit.lines
+    )
+
+    widget.retainedRunsComboBox.setCurrentText(selected_id)
+    assert widget.inspect_selected_retained_run() is True
+    assert '"state": "complete"' in widget.logTextEdit.lines[-1]
+    assert '"name": "small"' in widget.logTextEdit.lines[-1]
+    assert '"version": "0.1.1"' in widget.logTextEdit.lines[-1]
+    assert "C:/Música/entrevista.wav" in widget.logTextEdit.lines[-1]
+    assert "\\u00fa" not in widget.logTextEdit.lines[-1]
+
+    assert widget.view_selected_retained_draft() is True
+    assert widget.logTextEdit.lines[-2:] == [
+        f"Immutable generated draft for {selected_id}:",
+        draft,
+    ]
+    assert store.calls == [
+        ("list_runs", None),
+        ("inspect_run", selected_id),
+        ("read_immutable_draft", selected_id),
+    ]
+
+
+def test_retained_run_delete_requires_confirmation_and_refreshes(monkeypatch):
+    run_id = "20260810T120000000000Z-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    store = FakeRetainedRunStore(
+        (
+            SimpleNamespace(
+                run_id=run_id,
+                state="complete",
+                source_path="/tmp/input.wav",
+                error=None,
+            ),
+        )
+    )
+    monkeypatch.setattr(gui, "retained_run_store", lambda: store)
+    widget, _updates = create_widget(monkeypatch)
+    assert widget.refresh_retained_runs() is True
+
+    questions = []
+
+    def reject_delete(*args):
+        questions.append(args)
+        return gui.QMessageBox.No
+
+    monkeypatch.setattr(gui.QMessageBox, "question", reject_delete)
+
+    assert widget.delete_selected_retained_run() is False
+    assert not any(operation == "delete_run" for operation, _run_id in store.calls)
+
+    def approve_delete(*args):
+        questions.append(args)
+        return gui.QMessageBox.Yes
+
+    monkeypatch.setattr(gui.QMessageBox, "question", approve_delete)
+
+    assert widget.delete_selected_retained_run() is True
+    assert ("delete_run", run_id) in store.calls
+    assert widget.retainedRunsComboBox.count() == 0
+    assert f"Deleted retained run {run_id}." in widget.logTextEdit.lines
+    assert widget.logTextEdit.lines[-1] == "No retained runs were found."
+    assert len(questions) == 2
+    assert questions[0][1:3] == (
+        "Delete Retained Run",
+        f"Permanently delete retained run {run_id}? This cannot be undone.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("handler_name", "failed_operation", "expected_message"),
+    [
+        (
+            "refresh_retained_runs",
+            "list_runs",
+            "Could not list retained runs: store unavailable",
+        ),
+        (
+            "inspect_selected_retained_run",
+            "inspect_run",
+            "Could not inspect retained run",
+        ),
+        (
+            "view_selected_retained_draft",
+            "read_immutable_draft",
+            "Could not view retained draft",
+        ),
+        (
+            "delete_selected_retained_run",
+            "delete_run",
+            "Could not delete retained run",
+        ),
+    ],
+)
+def test_retained_run_management_reports_store_errors(
+    monkeypatch,
+    handler_name,
+    failed_operation,
+    expected_message,
+):
+    run_id = "20260810T120000000000Z-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    store = FakeRetainedRunStore(
+        failures={failed_operation: RuntimeError("store unavailable")}
+    )
+    monkeypatch.setattr(gui, "retained_run_store", lambda: store)
+    monkeypatch.setattr(
+        gui.QMessageBox,
+        "question",
+        lambda *_args: gui.QMessageBox.Yes,
+    )
+    widget, _updates = create_widget(monkeypatch)
+    widget.retainedRunsComboBox.addItem(run_id)
+
+    assert getattr(widget, handler_name)() is False
+    assert expected_message in widget.logTextEdit.lines[-1]
+    assert "store unavailable" in widget.logTextEdit.lines[-1]
 
 
 def test_compatibility_gui_command_round_trips_without_saved_option_groups(
@@ -1078,6 +1318,12 @@ def test_run_script_starts_worker_and_disables_controls(monkeypatch):
     assert widget.btnRunScript.disabled is True
     assert widget.btnSelectFile.disabled is True
     assert widget.btnSelectOutput.disabled is True
+    assert widget.retainRunCheckBox.disabled is True
+    assert widget.retainedRunsComboBox.disabled is True
+    assert widget.btnRefreshRetainedRuns.disabled is True
+    assert widget.btnInspectRetainedRun.disabled is True
+    assert widget.btnViewRetainedDraft.disabled is True
+    assert widget.btnDeleteRetainedRun.disabled is True
     assert widget.btnCancelScript.visible is True
     assert updates[-2] == {
         "last_input_path": "",
@@ -1352,12 +1598,14 @@ def test_cancel_script_stops_speechbrain_readiness_without_starting_generation(m
 def test_script_finished_exposes_success_state(monkeypatch):
     widget, _updates = create_widget(monkeypatch)
     widget.worker = FakeWorkerForGui([])
+    widget.retainRunCheckBox.setChecked(True)
 
     widget.script_finished()
 
     assert widget.lastGenerationSucceeded is True
     assert widget.lastGenerationError is None
     assert widget.generationStatusLabel.text == "Generation status: Completed successfully"
+    assert widget.retainRunCheckBox.isChecked() is False
 
 
 def test_script_finished_exposes_failure_state(monkeypatch):

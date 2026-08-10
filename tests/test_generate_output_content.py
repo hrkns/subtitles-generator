@@ -1,4 +1,5 @@
 import generate_output
+import pytest
 from transcription import (
     ModelSpec,
     TranscriptionRun,
@@ -134,7 +135,7 @@ def test_process_directory_merges_into_existing_output(tmp_path):
     )
     transcription_run = _run(_segment(0, 1000, 2000, "Replacement"))
 
-    generate_output.process_directory(
+    result = generate_output.process_directory(
         str(output_path), transcription_run, merge_subtitles=True
     )
 
@@ -142,3 +143,26 @@ def test_process_directory_merges_into_existing_output(tmp_path):
 
     assert [subtitle.index for subtitle in subtitles] == ["1", "2"]
     assert [subtitle.text for subtitle in subtitles] == ["Keep", "Replacement"]
+    assert result.resolved_path == str(output_path)
+    assert result.merged is True
+    assert "Replacement" in result.generated_content
+    assert "Keep" not in result.generated_content
+    assert result.published_content.encode("utf-8") == output_path.read_bytes()
+    assert "Keep" in result.published_content
+
+
+def test_atomic_output_failure_preserves_existing_srt(tmp_path, monkeypatch):
+    output_path = tmp_path / "output.srt"
+    output_path.write_text("existing output", encoding="utf-8")
+    transcription_run = _run(_segment(0, 0, 2000, "Replacement"))
+
+    def fail_replace(_source, _destination):
+        raise OSError("replace unavailable")
+
+    monkeypatch.setattr(generate_output.os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="replace unavailable"):
+        generate_output.process_directory(str(output_path), transcription_run)
+
+    assert output_path.read_text(encoding="utf-8") == "existing output"
+    assert list(tmp_path.iterdir()) == [output_path]

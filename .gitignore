@@ -157,3 +157,4 @@ src
 .app-config.json
 .cleaning-settings.json
 audio_cache/
+retained_runs/

@@ -76,6 +76,22 @@ def test_profile_rejects_non_json_safe_option_groups(option_groups, expected_mes
         TranscriptionProfile(option_groups=option_groups)
 
 
+@pytest.mark.parametrize(
+    "option_groups",
+    [
+        {"provider": {"api_key": "do-not-store"}},
+        {"provider": {"accessToken": "do-not-store"}},
+        {"provider": {"API_KEY": "do-not-store"}},
+        {"provider": {"CLIENT_SECRET": "do-not-store"}},
+        {"provider": {"service-password": "do-not-store"}},
+        {"provider": [{"client_secret": "do-not-store"}]},
+    ],
+)
+def test_profile_rejects_nested_credential_like_option_keys(option_groups):
+    with pytest.raises(TranscriptionProfileError, match="credential-like key"):
+        TranscriptionProfile(option_groups=option_groups)
+
+
 @pytest.mark.parametrize("field_name", ["model", "device", "language"])
 @pytest.mark.parametrize("value", [None, 1, "", "   "])
 def test_profile_requires_non_empty_string_settings(field_name, value):
