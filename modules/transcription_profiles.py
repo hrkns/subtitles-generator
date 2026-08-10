@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import math
+import re
 from types import MappingProxyType
 from typing import Any
 
@@ -19,6 +20,38 @@ TRANSCRIPTION_PROFILE_VERSION = 1
 COMPATIBILITY_MODEL = "tiny"
 COMPATIBILITY_DEVICE = "auto"
 COMPATIBILITY_LANGUAGE = "en"
+SENSITIVE_OPTION_KEY_NAMES = frozenset(
+    {
+        "api_key",
+        "apikey",
+        "access_token",
+        "authorization",
+        "auth_token",
+        "bearer_token",
+        "client_secret",
+        "credential",
+        "credentials",
+        "password",
+        "private_key",
+        "refresh_token",
+        "secret",
+        "token",
+    }
+)
+SENSITIVE_OPTION_KEY_SUFFIXES = (
+    "_api_key",
+    "_access_token",
+    "_auth_token",
+    "_bearer_token",
+    "_client_secret",
+    "_credential",
+    "_credentials",
+    "_password",
+    "_private_key",
+    "_refresh_token",
+    "_secret",
+    "_token",
+)
 
 
 class TranscriptionProfileError(ValueError):
@@ -27,6 +60,31 @@ class TranscriptionProfileError(ValueError):
 
 class UnsupportedTranscriptionProfileVersion(TranscriptionProfileError):
     """Raised when a profile cannot be safely interpreted by this version."""
+
+
+def _normalized_option_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
+
+
+def _reject_sensitive_option_key(key: str, context: str) -> None:
+    normalized_key = _normalized_option_key(key)
+    compact_key = normalized_key.replace("_", "")
+    sensitive_compact_names = {
+        name.replace("_", "") for name in SENSITIVE_OPTION_KEY_NAMES
+    }
+    sensitive_compact_suffixes = tuple(
+        suffix.replace("_", "") for suffix in SENSITIVE_OPTION_KEY_SUFFIXES
+    )
+    if (
+        normalized_key in SENSITIVE_OPTION_KEY_NAMES
+        or normalized_key.endswith(SENSITIVE_OPTION_KEY_SUFFIXES)
+        or compact_key in sensitive_compact_names
+        or compact_key.endswith(sensitive_compact_suffixes)
+    ):
+        raise TranscriptionProfileError(
+            f"{context} contains credential-like key '{key}'. Credentials must "
+            "not be stored in profiles or passed through ordinary CLI arguments."
+        )
 
 
 def _freeze_json_value(value: object, context: str) -> object:
@@ -45,6 +103,7 @@ def _freeze_json_value(value: object, context: str) -> object:
                 raise TranscriptionProfileError(
                     f"{context} object keys must be strings."
                 )
+            _reject_sensitive_option_key(key, context)
             frozen[key] = _freeze_json_value(item, f"{context}.{key}")
         return MappingProxyType(frozen)
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):

@@ -68,6 +68,32 @@ def execution_args():
   parser.add_argument('--save-cleaning-mode', action='store_true', help="Persist the provided --cleaning-mode value as the new default for future runs.")
   parser.add_argument('-o', '--output', type=str, help="Output SRT file path (if no name is given and only a path, then a default name will be used). If not provided at all, then the output location will be the same one as the input.")
   parser.add_argument('-m', '--merge', action='store_true', help='If defined, it includes the new generated subtitles into the existing SRT file defined in the output parameter (if provided).')
+  parser.add_argument(
+    '--retain-run',
+    action='store_true',
+    help="Retain this run's reproducible transcript, generated SRT, settings, and manifest. Source media is referenced and hashed but is not copied.",
+  )
+  management_group = parser.add_mutually_exclusive_group()
+  management_group.add_argument(
+    '--list-retained-runs',
+    action='store_true',
+    help='List retained run summaries and exit.',
+  )
+  management_group.add_argument(
+    '--inspect-retained-run',
+    metavar='RUN_ID',
+    help='Validate and print one retained run manifest, then exit.',
+  )
+  management_group.add_argument(
+    '--show-retained-srt',
+    metavar='RUN_ID',
+    help='Validate and print the immutable generated SRT for one retained run, then exit.',
+  )
+  management_group.add_argument(
+    '--delete-retained-run',
+    metavar='RUN_ID',
+    help='Permanently delete exactly one retained run bundle, then exit.',
+  )
   args = parser.parse_args()
   if args.transcription_profile is not None and any(
     value is not None for value in (args.language, args.model, args.device)
@@ -77,4 +103,33 @@ def execution_args():
     )
   if args.save_cleaning_mode and not args.cleaning_mode:
     parser.error("--save-cleaning-mode requires --cleaning-mode.")
+  management_requested = bool(args.list_retained_runs) or any(
+    value is not None
+    for value in (
+      args.inspect_retained_run,
+      args.show_retained_srt,
+      args.delete_retained_run,
+    )
+  )
+  generation_requested = any(
+    value not in (None, False)
+    for value in (
+      args.input,
+      args.checkpoints,
+      args.segments,
+      args.language,
+      args.model,
+      args.device,
+      args.transcription_profile,
+      args.cleaning_mode,
+      args.save_cleaning_mode,
+      args.output,
+      args.merge,
+      args.retain_run,
+    )
+  )
+  if management_requested and (generation_requested or args.version):
+    parser.error(
+      "Retained-run management options cannot be combined with generation options or --version."
+    )
   return args

@@ -194,6 +194,18 @@ def _install_stub_modules():
             def addWidget(self, widget):
                 self.widgets.append(widget)
 
+        class QScrollArea(QWidget):
+            def __init__(self):
+                super().__init__()
+                self.widget_resizable = False
+                self.widget = None
+
+            def setWidgetResizable(self, value):
+                self.widget_resizable = value
+
+            def setWidget(self, widget):
+                self.widget = widget
+
         class QPushButton:
             def __init__(self, text=""):
                 self.text = text
@@ -332,6 +344,7 @@ def _install_stub_modules():
         qtwidgets_module.QLabel = QLabel
         qtwidgets_module.QMessageBox = QMessageBox
         qtwidgets_module.QPushButton = QPushButton
+        qtwidgets_module.QScrollArea = QScrollArea
         qtwidgets_module.QTextEdit = QTextEdit
         qtwidgets_module.QVBoxLayout = QVBoxLayout
         qtwidgets_module.QWidget = QWidget

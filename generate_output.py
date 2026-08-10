@@ -1,11 +1,53 @@
 import logging
 import datetime
 import os
+import tempfile
+from dataclasses import dataclass
 
 from modules import TranscriptionRun
 
 # Set up logging
 logging.basicConfig(level=logging.INFO)
+
+
+@dataclass(frozen=True)
+class OutputResult:
+    """The immutable generated draft and the exact content published to disk."""
+
+    resolved_path: str
+    generated_content: str
+    published_content: str
+    merged: bool
+
+
+def atomic_write_text(path, content):
+    """Atomically replace ``path`` with UTF-8 text from the same directory."""
+
+    output_directory = os.path.dirname(os.path.abspath(path))
+    temporary_path = None
+    try:
+        descriptor, temporary_path = tempfile.mkstemp(
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            dir=output_directory,
+        )
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as output_file:
+            output_file.write(content)
+            output_file.flush()
+            os.fsync(output_file.fileno())
+        os.replace(temporary_path, path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None and os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def serialize_srt_text(content):
+    """Apply the platform newline translation used by the legacy writer."""
+
+    if os.linesep == "\n":
+        return content
+    return content.replace("\n", os.linesep)
 
 class Subtitle:
     def __init__(self, index, start, end, text):
@@ -149,27 +191,40 @@ def merge_srt_content(srt1_content, srt2_content):
 def process_directory(output_path, transcription_run, merge_subtitles=False):
     try:
         logging.info("Processing canonical transcription run")
-        srt_content = create_srt_content(transcription_run)
+        logical_generated_content = create_srt_content(transcription_run).strip()
+        logical_published_content = logical_generated_content
         logging.info("Completed processing canonical transcription run")
 
-        if merge_subtitles and os.path.exists(output_path):
+        merged_existing_output = bool(merge_subtitles and os.path.exists(output_path))
+        if merged_existing_output:
             # If the merge flag is set, merge the new subtitles with the existing ones.
             logging.info(f"Merging generated subtitles with existing ones")
             with open(output_path, 'r', encoding='utf-8') as file:
                 existing_srt_content = file.read()
-            srt_content = merge_srt_content(existing_srt_content, srt_content)
+            logical_published_content = merge_srt_content(
+                existing_srt_content,
+                logical_generated_content,
+            ).strip()
+
+        generated_content = serialize_srt_text(logical_generated_content)
+        published_content = serialize_srt_text(logical_published_content)
 
         logging.info(f"Writing to output file: {output_path}")
-        with open(output_path, 'w', encoding='utf-8') as srt_output_file:
-            srt_output_file.write(srt_content.strip())
+        atomic_write_text(output_path, published_content)
     except Exception as e:
         logging.error(f"An error occurred while processing the canonical transcription run: {str(e)}", exc_info=True)
         raise
 
     logging.info("All files have been processed.")
+    return OutputResult(
+        resolved_path=output_path,
+        generated_content=generated_content,
+        published_content=published_content,
+        merged=merged_existing_output,
+    )
 
 def generate_output(args, transcription_run):
     output_path = args.output or os.path.dirname(args.input)
     output_path = validate_output(output_path)
     merge_subtitles = args.merge
-    process_directory(output_path, transcription_run, merge_subtitles)
+    return process_directory(output_path, transcription_run, merge_subtitles)

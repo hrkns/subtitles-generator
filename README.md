@@ -10,6 +10,7 @@ Subtitles Generator is a versatile tool designed to generate subtitles (SRT file
 - Ability to specify specific audio segments for processing.
 - Language specification for the audio content.
 - Versioned transcription profiles with language, built-in Whisper model, and device controls in both the CLI and GUI.
+- Opt-in, checksummed retained-run bundles with CLI and GUI inspection, immutable-draft viewing, and deletion.
 - Control over the output file path and naming.
 - Graphical User Interface (GUI) for simplified operation.
 
@@ -60,8 +61,12 @@ The GUI now includes:
 - a status message that explains the selected mode and warns when `speechbrain` is unavailable
 - a pre-launch validation step for `speechbrain` that checks the real enhancer can be prepared before the generation subprocess starts
 - an explicit generation status that distinguishes running, successful, and failed subprocesses
+- an unchecked per-run retention option; source media is hashed and referenced but is not copied
+- retained-run controls to refresh, inspect, view the verified immutable generated draft, and delete a selected bundle after confirmation
 
 ![Alt text](assets/img/gui.png)
+
+The screenshot illustrates the core generation controls; current builds place the additional retained-run controls in the same scrollable window.
 
 ### Using the Command Line
 
@@ -69,7 +74,7 @@ The application can also be initiated with specific parameters detailed below:
 
 #### Mandatory Arguments:
 
-- `-i` or `--input`: The path to the input audio file in a supported audio format or supported video format. This argument is required.
+- `-i` or `--input`: The path to the input audio file in a supported audio format or supported video format. This argument is required for generation; retained-run management commands do not require it.
   - The input is normalized into an internal WAV working file before segmentation and transcription.
   - You can leave cleaning disabled with `off`, use the default lightweight `basic` mode after the base install, or enable the optional heavier `speechbrain` mode after running the separate SpeechBrain installer.
   - Guaranteed supported input extensions are listed in the [Supported Input Formats](#supported-input-formats) section.
@@ -90,7 +95,7 @@ The application can also be initiated with specific parameters detailed below:
 
 - `--device`: The inference device: `auto`, `cpu`, `cuda`, or `mps`. An explicit value overrides the saved preferred profile. Explicit `cuda` or `mps` requests are capability-checked before preprocessing and fail without falling back when unavailable.
 
-- `--transcription-profile-json`: A complete versioned transcription profile serialized as JSON for the current run. It replaces the saved preferred profile, including `option_groups`, and cannot be combined with `--language`, `--model`, or `--device`. The GUI uses this boundary so readiness and generation receive exactly the same profile.
+- `--transcription-profile-json`: A complete versioned transcription profile serialized as JSON for the current run. It replaces the saved preferred profile, including `option_groups`, and cannot be combined with `--language`, `--model`, or `--device`. The GUI uses this boundary so readiness and generation receive exactly the same profile. Credential-like option keys are rejected recursively; do not place secrets inside prompt text or other ordinary profile values.
 
 - `--cleaning-mode`: Optional preprocessing mode to apply once to the normalized working audio before segmentation and transcription. Supported values are `off`, `basic`, and `speechbrain`.
   - `off` keeps the normalized working WAV unchanged.
@@ -100,6 +105,18 @@ The application can also be initiated with specific parameters detailed below:
 
 - `--save-cleaning-mode`: Persist the provided `--cleaning-mode` value as the new default for future runs. This flag requires `--cleaning-mode`.
   - The saved preference is reused on later runs only when `--cleaning-mode` is omitted.
+
+- `--retain-run`: Opt into a durable, reproducible bundle for this generation. Retention is off by default. The source file is streamed to calculate SHA-256 identity and its path is recorded, but its media bytes are not copied into the bundle.
+
+- `--list-retained-runs`: Print retained-run summaries as JSON and exit.
+
+- `--inspect-retained-run RUN_ID`: Validate artifact hashes and schemas, then print the manifest, settings, versions, and canonical raw transcript as JSON before exiting.
+
+- `--show-retained-srt RUN_ID`: Validate and print the immutable generated SRT for a complete run, then exit.
+
+- `--delete-retained-run RUN_ID`: Permanently delete exactly the named retained bundle and exit. Run IDs are validated and deletion is confined to the retained-data root.
+
+The four retained-run management options are mutually exclusive and cannot be combined with generation options or `--version`.
 
 ### Examples:
 
@@ -181,6 +198,31 @@ python main.py -i /path/to/audio.mp3 --cleaning-mode basic --save-cleaning-mode
 python main.py -i /path/to/audio.mp3 --cleaning-mode off
 ```
 
+13. Retaining a reproducible run:
+
+```
+python main.py -i /path/to/audio.mp3 -o /path/to/output.srt --retain-run
+```
+
+14. Listing and inspecting retained runs:
+
+```
+python main.py --list-retained-runs
+python main.py --inspect-retained-run 20260810T120000.000000Z-0123456789abcdef0123456789abcdef
+```
+
+15. Viewing a verified immutable draft:
+
+```
+python main.py --show-retained-srt 20260810T120000.000000Z-0123456789abcdef0123456789abcdef
+```
+
+16. Permanently deleting a retained bundle:
+
+```
+python main.py --delete-retained-run 20260810T120000.000000Z-0123456789abcdef0123456789abcdef
+```
+
 ## Transcription Profiles and Readiness
 
 Application configuration now uses schema version 1. Existing unversioned `.app-config.json` files are migrated in memory without changing their declared path or cleaning settings, and receive a preferred transcription profile equivalent to the compatibility profile. Malformed files and unsupported future schema/profile versions are reported and are not overwritten by preference saves. The CLI and GUI can continue the current run with compatibility defaults while leaving the invalid file untouched; explicit `basic` or `speechbrain` cleaning uses its built-in strategy defaults without re-reading that file.
@@ -205,6 +247,25 @@ Effective transcription settings are resolved in this order:
 Unsaved GUI edits affect only the current generation. Selecting `Compatibility` materializes the complete compatibility profile and clears inherited `option_groups` for that run; selecting `Preferred` reloads and materializes the complete saved profile. The save-profile checkbox persists all visible transcription fields only after readiness validation succeeds.
 
 GUI readiness runs on a worker thread, with the Whisper provider probe isolated in a non-Qt child process for runtime compatibility. It never calls model loading or transcription. The probe checks dynamic built-in model availability, language validity, and explicit device support, then reports whether the provider's expected model file is already cached. If weights are not cached, the explicit `Generate Subtitles` action may allow Whisper to download them when generation actually begins; merely opening the GUI, changing a selector, or running readiness does not download a model. Cancellation and window close terminate an active readiness probe before generation can launch.
+
+## Reproducible Retained Runs
+
+Every generation now uses a unique child beneath `./tmp/`, and cleanup removes only that exact run directory. Stale or concurrent sibling workspaces are not reused or deleted. This isolation applies even when durable retention is disabled.
+
+Retention is explicitly opt-in through `--retain-run` or the unchecked GUI checkbox. Complete bundles are stored beneath `./retained_runs/<run-id>/`, outside temporary storage, and can be copied as portable local exports. The retained path is ignored by Git. No files are uploaded, credential-like profile option keys are rejected, and source media is never copied by default. Users must still avoid embedding secrets in free-form prompts, filenames, or paths.
+
+A version 1 bundle contains:
+
+- `manifest.json`: run ID, lifecycle state, UTC timestamps, source path and streamed SHA-256 identity, artifact paths, sizes, hashes, and failure details
+- `raw_transcript.json`: the canonical schema-versioned transcript with millisecond timing and provenance
+- `generated.srt`: the immutable draft generated only from that transcript
+- `settings.json`: request/output behavior, the complete selected profile, and the model/device/language, cleaning strategy, segmentation ranges, and provider arguments actually applied. Later-compatible profile option groups are preserved as selected metadata and are not mislabeled as applied until a later roadmap item wires them into decoding.
+- `versions.json`: application, Python/platform, backend/model, contract/profile, dependency, and formatter versions
+- `published.srt`: present only when an existing output was actually merged; `generated.srt` remains the unmerged draft
+
+Files are committed with same-directory atomic replacement. The manifest begins in `partial` and becomes `complete` only after every required artifact is durably written; the complete manifest is the final commit point. The opted-in source is streamed again after transcription and must still match its recorded path, size, modification time, and digest before SRT generation can complete. Requested runs that fail or are interrupted remain inspectable as `failed` or `interrupted`, but cannot be opened as valid drafts or treated as usable benchmark/training data. A hard process termination may leave `partial`, which is likewise non-usable.
+
+Immutability is enforced by the application: a session cannot overwrite an artifact already recorded in its manifest, and all reads validate stored SHA-256 digests. Filesystem administrators can still modify local files, in which case inspection reports an integrity failure. Deletion is irreversible and removes the whole selected bundle, so verify the exact run ID before using the CLI command or confirm the GUI prompt.
 
 ## Testing
 

@@ -4,9 +4,9 @@ Date: 2026-07-25
 
 Status: Active
 
-Current step: `ACC-03`
+Current step: `ACC-04`
 
-Last updated: 2026-08-07
+Last updated: 2026-08-10
 
 Application baseline: `0.1.1`
 
@@ -264,8 +264,8 @@ Every roadmap PR must satisfy all applicable requirements below:
 | --- | --- | --- | --- | --- | --- | --- |
 | `ACC-01` | Accuracy baseline, reliable success/failure reporting, and explicit/automatic language selection | `Complete` | None | Existing defaults retained | [#13](https://github.com/hrkns/subtitles-generator/pull/13) | 184 automated tests passed; approved corpus pending |
 | `ACC-02` | Canonical transcriber contract and selectable built-in models in the CLI | `Complete` | `ACC-01` | `tiny` remains default | [#14](https://github.com/hrkns/subtitles-generator/pull/14) | 216 deterministic tests passed; cached `tiny`/CPU smoke passed |
-| `ACC-03` | Versioned model profiles and GUI parity | `In progress` | `ACC-02` | Existing GUI profile migrates to `tiny`/English | Pending | 340 deterministic tests passed; cached smoke and isolated GUI readiness verified |
-| `ACC-04` | Durable, reproducible, and deletable generation-run artifacts | `Planned` | `ACC-02`, `ACC-03` | Retention opt-in | Pending | Pending |
+| `ACC-03` | Versioned model profiles and GUI parity | `Complete` | `ACC-02` | Existing GUI profile migrates to `tiny`/English | [#15](https://github.com/hrkns/subtitles-generator/pull/15) | 340 deterministic tests passed; cached smoke and isolated GUI readiness verified |
+| `ACC-04` | Durable, reproducible, and deletable generation-run artifacts | `In progress` | `ACC-02`, `ACC-03` | Retention opt-in | Pending | 415 deterministic tests passed; retained lifecycle and byte-compatible golden output verified |
 | `ACC-05` | Trusted local and Hugging Face Whisper-compatible model sources | `Planned` | `ACC-03`, `ACC-04` | Custom sources opt-in | Pending | Pending |
 | `ACC-06` | Measured decoding presets, terminology prompts, and cross-chunk context | `Planned` | `ACC-01`, `ACC-03` | Current decoding remains default initially | Pending | Pending |
 | `ACC-07` | Speech-aware chunking and optional VAD | `Planned` | `ACC-04`, `ACC-06` | Existing checkpoints remain available | Pending | Pending |
@@ -397,7 +397,7 @@ CLI users can choose a built-in Whisper model appropriate to their accuracy, spe
 
 ### ACC-03 - Add Versioned Model Profiles and GUI Parity
 
-Status: `In progress`
+Status: `Complete`
 
 Depends on: `ACC-02`
 
@@ -443,21 +443,21 @@ GUI users can select language, built-in model, and device settings, save a prefe
 
 #### Completion Record
 
-- GitHub PR: Pending
-- Completed: Pending merge
+- GitHub PR: [#15](https://github.com/hrkns/subtitles-generator/pull/15)
+- Completed: 2026-08-10
 - Implementation summary: Added root config schema version 1 and immutable versioned transcription profiles; safe in-memory migration; atomic profile persistence; complete-run-profile then field-level explicit/saved/compatibility precedence; shared model, language, and device validation before preprocessing; GUI Preferred/Compatibility controls and one-run overrides; authoritative full-profile GUI-to-CLI materialization through `--transcription-profile-json`; qualitative resource/cache guidance; and cancellable asynchronous readiness in a non-Qt child process so the Windows PyQt and Torch runtimes remain isolated.
 - Test evidence: `python -m pytest -q -p no:cacheprovider` - 340 passed and one opt-in smoke skipped. Coverage includes profile serialization/migration/preservation, complete-profile parsing and scalar-flag exclusivity, exact Preferred `option_groups` handoff and Compatibility group clearing, declared config/profile fallback with unrelated `ValueError` and `RuntimeError` fail-fast behavior, malformed/non-UTF-8/future-config no-overwrite behavior with explicit-run-profile preservation, CLI compatibility fallback (including built-in `basic`/`speechbrain` strategy defaults), CLI saved-profile and partial-override orchestration, invalid model/language/device no-fallback cases, GUI command-to-CLI round trips, selected-language output naming and messaging, readiness no-load/cache/failure behavior, and readiness/generation cancellation, post-exit outcome preservation, and close-startup races. `python -m py_compile` passed for all changed production modules, and `git diff --check` reported no whitespace errors.
 - Integration verification: `python main.py --help` and `python main.py --version` succeeded. On 2026-08-07, a real offscreen PyQt instance resolved Compatibility to the complete `tiny`/`auto`/English profile with empty `option_groups` and an alternate Preferred profile to `small`/CPU/Spanish with a non-empty decoding option group. Both GUI commands used only `--transcription-profile-json`; parsing those commands reproduced the selected profiles exactly, with no scalar profile flags or saved-profile inheritance. Isolated readiness reported the compatibility model as cached and the alternate as uncached, while the Whisper cache remained unchanged (`tiny.pt` only). `SUBTITLES_RUN_WHISPER_SMOKE=1 python -m pytest tests/test_whisper_smoke.py -q -p no:cacheprovider` then passed a real cached `tiny`/CPU inference with network access blocked.
 - Benchmark evidence: The ACC-01 default golden SRT remains covered and no transcription or formatter default changed. Speed, resource, recognition-accuracy, and correction-effort comparisons remain pending because there is no approved evaluation corpus or target hardware in the repository; no larger model was downloaded for this PR.
 - Migrations or default changes: Unversioned/root-v0 app configs migrate in memory to schema version 1 with profile version 1 and `tiny`/`auto` device/English compatibility settings. A complete explicit run profile replaces the saved profile atomically, including `option_groups`; when it is absent, resolution remains per field from scalar CLI value to saved preferred profile to compatibility value. Existing cleaning and path settings are retained. Invalid, malformed, or unsupported future config/profile data is surfaced and never overwritten; CLI generation uses the explicit run profile when present and built-in defaults for other config-backed settings. Defaults and generated SRT semantics are unchanged.
 - Known limitations: ACC-03 supports installed built-in Whisper identifiers only; trusted local and Hugging Face sources remain deferred to `ACC-05`. `option_groups` are preserved for later settings but are not yet editable. Cache inspection is best effort and may report unknown for compatible providers. Full alternate-model inference was explicitly removed from the ACC-03 merge gate because ACC-03 changes GUI/profile resolution and command handoff, while built-in model execution is covered by the ACC-02 transcriber contract. The ACC-02 larger-model benchmark remains pending because no alternate model, approved evaluation sample, or target hardware is available; no checkpoint is downloaded solely for GUI-parity verification.
-- Notes: Local implementation is ready for PR review. Keep `ACC-03` In progress and `ACC-04` Planned until the implementation PR is merged; then record the PR/merge date, mark `ACC-03` Complete, and promote the eligible successor according to the status rules.
+- Notes: Merged through commit `e54a913`. ACC-04 is now the active implementation item.
 
 ## Milestone 2: Reproducible and Extensible Generation
 
 ### ACC-04 - Persist Durable, Reproducible Generation Artifacts
 
-Status: `Planned`
+Status: `In progress`
 
 Depends on: `ACC-02`, `ACC-03`
 
@@ -504,10 +504,14 @@ Users can opt to retain a generation run, inspect how it was produced, reopen it
 #### Completion Record
 
 - GitHub PR: Pending
-- Completed: Pending
-- Test evidence: Pending
-- Benchmark evidence: Pending
-- Notes: Pending
+- Completed: Pending merge
+- Implementation summary: Replaced shared temporary output with timestamp/UUID run workspaces whose cleanup is confined to the exact child; threaded structured millisecond ranges, the selected profile, exact applied provider options, and transcription/cleaning settings into the canonical run; added streamed SHA-256 source identity with post-transcription revalidation; added atomic, schema-versioned retained bundles with partial/complete/failed/interrupted states, checksummed and identity-bound canonical transcript/settings/versions/generated SRT and optional merged published SRT; made user SRT publication atomic while preserving platform newline bytes; added CLI and scrollable GUI retention, verified detail inspection, immutable-draft view, and confirmed deletion; rejected credential-like profile option keys; and deferred media/transcription imports so version/help/retained-run management do not initialize the media or model stack.
+- Test evidence: `python -m pytest -q -p no:cacheprovider` - 415 passed and one opt-in cached-provider smoke skipped. Coverage includes concurrent/stale workspace isolation, exact cleanup boundaries, source hashing, post-transcription revalidation and change detection, Unicode paths/content, canonical transcript/run/source binding, immutable and atomic artifact writes, manifest-last completion, corrupt/missing/digest-mismatched artifacts, strict JSON/schema handling, active-directory replacement, partial/failure/interruption states, traversal/symlink/junction-safe inspection and deletion, retention opt-out, selected-versus-applied settings/profile/segmentation serialization, credential-like option rejection at profile and CLI boundaries, CLI parsing and generation/management exclusivity (including empty IDs), management paths that bypass media/model work, GUI opt-in/non-persistence and list/detail-inspect/view/delete behavior in a scrollable live layout, merged draft/published separation, atomic output failure, and the byte-compatible ACC-01 golden SRT. `python -m py_compile` passed for all changed production modules and `git diff --check` reported no whitespace errors.
+- Integration verification: `python main.py --help`, `python main.py --version`, and `python main.py --list-retained-runs` succeeded on 2026-08-10 without importing the locally unavailable libmagic runtime. The orchestration suite created a retained run from a Unicode-named source, verified its source digest, manifest and artifact digests, complete profile option groups, cleaning and millisecond ranges, canonical transcript, immutable SRT, versions, source non-copying, survival after exact temporary cleanup, then exercised inspection and complete deletion. Real model inference was not repeated because ACC-04 does not change recognition and the cached-provider smoke remains opt-in.
+- Benchmark evidence: The ACC-01 compatibility-profile golden SRT is byte-for-byte unchanged. ACC-04 changes isolation and persistence rather than recognition or formatting, so no new accuracy benchmark is required.
+- Migrations or default changes: No app-config migration is required because retention is a per-run option and is not persisted. Retention remains disabled by default. Temporary workspaces remain under `./tmp/` but are unique run children; opted-in bundles use the Git-ignored `./retained_runs/` root. Source media is hashed, revalidated, and referenced, never copied by default. Existing profiles remain schema version 1, with credential-like option keys now rejected rather than stored or sent through ordinary CLI profile JSON.
+- Known limitations: Immutability is enforced by write-once application APIs plus manifest digests rather than filesystem permissions. A hard process termination can leave a visible non-usable `partial` bundle. Bundles are directly portable directories, but there is no separate archive/export command. Retained reproduction still depends on access to the recorded source path or another file with the recorded SHA-256 identity and compatible local model/runtime assets.
+- Notes: Implementation and deterministic verification are complete locally. Keep `ACC-04` In progress and `ACC-05` Planned until the implementation PR is merged; then record the PR/merge date and promote the eligible successor according to the status rules.
 
 ### ACC-05 - Support Trusted User-Provided Whisper-Compatible Models
 

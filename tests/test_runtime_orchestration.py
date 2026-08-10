@@ -216,6 +216,31 @@ def test_execution_args_rejects_malformed_transcription_profile_json(
     assert "Could not parse transcription profile JSON" in capsys.readouterr().err
 
 
+def test_execution_args_rejects_credential_like_profile_option_keys(
+    monkeypatch,
+    capsys,
+):
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "main.py",
+            "--input",
+            "input.mp3",
+            "--transcription-profile-json",
+            (
+                '{"profile_version":1,"model":"tiny","device":"auto",'
+                '"language":"en","option_groups":{"provider":'
+                '{"API_KEY":"do-not-store"}}}'
+            ),
+        ],
+    )
+
+    with pytest.raises(SystemExit):
+        execution_args()
+
+    assert "credential-like key" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("flag", "value"),
     [
@@ -351,8 +376,14 @@ def test_process_input_uses_checkpoint_flow_for_audio_input(tmp_path, monkeypatc
             segments=expected_canonical_segments,
         )
 
-    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+    def fake_prepare_transcription_audio(
+        input_path,
+        cleaning_mode,
+        already_resolved=False,
+        strategy_settings=None,
+    ):
         calls["prepare_transcription_audio"] = (input_path, cleaning_mode, already_resolved)
+        calls["cleaning_strategy_settings"] = strategy_settings
         return (os.path.join(process_input_module.TMP_DIR, process_input_module.WORKING_AUDIO_FILENAME), fake_audio)
 
     monkeypatch.setattr(process_input_module, "prepare_transcription_audio", fake_prepare_transcription_audio)
@@ -376,7 +407,10 @@ def test_process_input_uses_checkpoint_flow_for_audio_input(tmp_path, monkeypatc
     assert transcription_run.source_media_id == "input.mp3"
     assert transcription_run.model_spec == ModelSpec(name="tiny", device="auto")
     assert transcription_run.language == "en"
-    assert transcription_run.preprocessing_settings == {"cleaning_mode": "basic"}
+    assert transcription_run.preprocessing_settings["cleaning_mode"] == "basic"
+    assert dict(transcription_run.preprocessing_settings["strategy_settings"]) == (
+        modules.APP_CONFIG_DEFAULTS["basic_strategy_settings"]
+    )
     assert transcription_run.to_dict()["segmentation_settings"] == {
         "mode": "checkpoints",
         "requested_value": "30s",
@@ -385,8 +419,93 @@ def test_process_input_uses_checkpoint_flow_for_audio_input(tmp_path, monkeypatc
             {"start_ms": 30000, "end_ms": 65000},
         ],
     }
-    assert transcription_run.decoding_settings == {"requested_language": "en"}
+    assert transcription_run.decoding_settings["requested_language"] == "en"
+    assert dict(
+        transcription_run.decoding_settings["selected_transcription_profile"]
+    ) == TranscriptionProfile().to_dict()
     assert transcription_run.segments == expected_canonical_segments
+
+
+def test_process_input_threads_explicit_run_workspace_and_identity_through_pipeline(
+    tmp_path,
+    monkeypatch,
+):
+    shared_root = tmp_path / "temporary"
+    workspace = shared_root / "run-child"
+    sibling = shared_root / "stale-sibling"
+    sibling.mkdir(parents=True)
+    fake_audio = FakeAudio(1000)
+    calls = {}
+
+    def fake_prepare_transcription_audio(
+        input_path,
+        cleaning_mode,
+        already_resolved=False,
+        strategy_settings=None,
+        workspace_dir=None,
+    ):
+        calls["prepare"] = (
+            input_path,
+            cleaning_mode,
+            already_resolved,
+            strategy_settings,
+            workspace_dir,
+        )
+        return str(workspace / "working_input_audio.wav"), fake_audio
+
+    def fake_process_audio_segments(
+        input_audio,
+        segments,
+        language,
+        transcriber,
+        workspace_dir=None,
+    ):
+        calls["segments"] = (input_audio, segments, language, workspace_dir)
+        return make_transcription_run(
+            model_spec=transcriber.model_spec,
+            language=language,
+        )
+
+    monkeypatch.setattr(
+        process_input_module,
+        "prepare_transcription_audio",
+        fake_prepare_transcription_audio,
+    )
+    monkeypatch.setattr(
+        process_input_module,
+        "process_audio_segments",
+        fake_process_audio_segments,
+    )
+
+    transcription_run = process_input_module.process_input(
+        SimpleNamespace(
+            input="input.mp3",
+            checkpoints=None,
+            segments=None,
+            language=None,
+            cleaning_mode="off",
+            workspace_dir=str(workspace),
+            run_id="retained-run-id",
+            source_media_id="sha256:" + "a" * 64,
+        )
+    )
+
+    assert calls["prepare"] == (
+        "input.mp3",
+        "off",
+        True,
+        None,
+        str(workspace),
+    )
+    assert calls["segments"] == (
+        fake_audio,
+        [(0, 1000)],
+        "en",
+        str(workspace),
+    )
+    assert transcription_run.run_id == "retained-run-id"
+    assert transcription_run.source_media_id == "sha256:" + "a" * 64
+    assert sibling.is_dir()
 
 
 def test_process_input_uses_video_extraction_and_default_full_range(tmp_path, monkeypatch):
@@ -437,13 +556,16 @@ def test_process_input_uses_video_extraction_and_default_full_range(tmp_path, mo
     assert transcription_run.source_media_id == "input.mp4"
     assert transcription_run.model_spec == ModelSpec()
     assert transcription_run.language == "es"
-    assert transcription_run.preprocessing_settings == {"cleaning_mode": "off"}
+    assert transcription_run.preprocessing_settings == {
+        "cleaning_mode": "off",
+        "strategy_settings": {},
+    }
     assert transcription_run.to_dict()["segmentation_settings"] == {
         "mode": "full",
         "requested_value": None,
         "ranges_ms": [{"start_ms": 0, "end_ms": 42000}],
     }
-    assert transcription_run.decoding_settings == {"requested_language": "es"}
+    assert transcription_run.decoding_settings["requested_language"] == "es"
 
 
 def test_process_input_passes_explicit_auto_as_automatic_detection(tmp_path, monkeypatch, caplog):
@@ -485,7 +607,7 @@ def test_process_input_passes_explicit_auto_as_automatic_detection(tmp_path, mon
     )
     assert calls["process_audio_segments"][3].model_spec == ModelSpec()
     assert transcription_run.language == "es"
-    assert transcription_run.decoding_settings == {"requested_language": "auto"}
+    assert transcription_run.decoding_settings["requested_language"] == "auto"
     assert "Using automatic audio language detection." in caplog.text
 
 
@@ -593,7 +715,7 @@ def test_process_input_passes_selected_model_and_device_to_transcriber(
         transcriber,
     )
     assert transcription_run.model_spec == ModelSpec(name="small", device="cpu")
-    assert transcription_run.decoding_settings == {"requested_language": "es"}
+    assert transcription_run.decoding_settings["requested_language"] == "es"
 
 
 @pytest.mark.parametrize(
@@ -685,7 +807,10 @@ def test_process_input_uses_saved_preferred_profile_when_cli_fields_are_omitted(
     )
     assert transcription_run.model_spec == ModelSpec(name="small", device="cpu")
     assert transcription_run.language == "es"
-    assert transcription_run.decoding_settings == {"requested_language": "es"}
+    assert transcription_run.decoding_settings["requested_language"] == "es"
+    assert dict(
+        transcription_run.decoding_settings["selected_transcription_profile"]
+    ) == saved_profile.to_dict()
 
 
 def test_explicit_cli_fields_override_saved_profile_independently_and_preserve_auto(
@@ -727,7 +852,7 @@ def test_explicit_cli_fields_override_saved_profile_independently_and_preserve_a
     )
     assert transcription_run.model_spec == ModelSpec(name="base", device="cpu")
     assert transcription_run.language == "fr"
-    assert transcription_run.decoding_settings == {"requested_language": "auto"}
+    assert transcription_run.decoding_settings["requested_language"] == "auto"
 
 
 def test_missing_saved_profile_retains_compatibility_defaults(
@@ -759,7 +884,7 @@ def test_missing_saved_profile_retains_compatibility_defaults(
         device="auto",
     )
     assert transcription_run.model_spec == ModelSpec(name="tiny", device="auto")
-    assert transcription_run.decoding_settings == {"requested_language": "en"}
+    assert transcription_run.decoding_settings["requested_language"] == "en"
 
 
 def test_invalid_app_config_uses_compatibility_defaults_without_overwriting_file(
@@ -1107,14 +1232,19 @@ def test_process_input_uses_saved_cleaning_mode_when_no_explicit_selection(tmp_p
 
     monkeypatch.setattr(
         process_input_module,
-        "load_cleaning_settings",
+        "load_app_config",
         lambda: {
-            "default_cleaning_mode": "basic",
-            "preselect_saved_cleaning_mode": True,
+            **modules.APP_CONFIG_DEFAULTS,
+            "preferred_cleaning_mode": "basic",
         },
     )
 
-    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+    def fake_prepare_transcription_audio(
+        input_path,
+        cleaning_mode,
+        already_resolved=False,
+        strategy_settings=None,
+    ):
         calls["prepare_transcription_audio"] = (input_path, cleaning_mode, already_resolved)
         return (os.path.join(process_input_module.TMP_DIR, process_input_module.WORKING_AUDIO_FILENAME), fake_audio)
 
@@ -1151,18 +1281,22 @@ def test_process_input_uses_saved_cleaning_mode_when_no_explicit_selection(tmp_p
         "en",
     )
     assert calls["process_audio_segments"][3].model_spec == ModelSpec()
-    assert transcription_run.preprocessing_settings == {"cleaning_mode": "basic"}
+    assert transcription_run.preprocessing_settings["cleaning_mode"] == "basic"
+    assert dict(transcription_run.preprocessing_settings["strategy_settings"]) == (
+        modules.APP_CONFIG_DEFAULTS["basic_strategy_settings"]
+    )
 
 
 def test_process_input_resolves_cleaning_mode_once_and_reuses_it_for_persistence_and_preprocessing(tmp_path, monkeypatch):
     tmp_dir = tmp_path / "tmp"
     monkeypatch.setattr(process_input_module, "TMP_DIR", f"{tmp_dir}{os.sep}")
 
-    calls = {"resolve_cleaning_mode": 0, "events": []}
+    calls = {"resolve_run_cleaning_mode": 0, "events": []}
     fake_audio = FakeAudio(42000)
 
-    def fake_resolve_cleaning_mode(explicit_cleaning_mode):
-        calls["resolve_cleaning_mode"] += 1
+    def fake_resolve_run_cleaning_mode(app_config, explicit_cleaning_mode):
+        calls["resolve_run_cleaning_mode"] += 1
+        assert app_config["preferred_cleaning_mode"] is None
         assert explicit_cleaning_mode == "basic"
         return "basic"
 
@@ -1170,7 +1304,12 @@ def test_process_input_resolves_cleaning_mode_once_and_reuses_it_for_persistence
         calls["events"].append("save_cleaning_settings")
         calls["save_cleaning_settings"] = (default_cleaning_mode, preselect_saved_cleaning_mode)
 
-    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+    def fake_prepare_transcription_audio(
+        input_path,
+        cleaning_mode,
+        already_resolved=False,
+        strategy_settings=None,
+    ):
         calls["events"].append("prepare_transcription_audio")
         calls["prepare_transcription_audio"] = (input_path, cleaning_mode, already_resolved)
         return (os.path.join(process_input_module.TMP_DIR, process_input_module.WORKING_AUDIO_FILENAME), fake_audio)
@@ -1188,7 +1327,11 @@ def test_process_input_resolves_cleaning_mode_once_and_reuses_it_for_persistence
             language=audio_language,
         )
 
-    monkeypatch.setattr(process_input_module, "resolve_cleaning_mode", fake_resolve_cleaning_mode)
+    monkeypatch.setattr(
+        process_input_module,
+        "resolve_run_cleaning_mode",
+        fake_resolve_run_cleaning_mode,
+    )
     monkeypatch.setattr(
         process_input_module,
         "load_cleaning_settings",
@@ -1212,7 +1355,7 @@ def test_process_input_resolves_cleaning_mode_once_and_reuses_it_for_persistence
 
     process_input_module.process_input(args)
 
-    assert calls["resolve_cleaning_mode"] == 1
+    assert calls["resolve_run_cleaning_mode"] == 1
     assert calls["events"] == ["prepare_transcription_audio", "save_cleaning_settings", "process_audio_segments"]
     assert calls["save_cleaning_settings"] == ("basic", False)
     assert calls["prepare_transcription_audio"] == ("input.mp3", "basic", True)
@@ -1230,7 +1373,12 @@ def test_process_input_does_not_persist_cleaning_mode_when_preprocessing_fails(t
 
     calls = {}
 
-    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+    def fake_prepare_transcription_audio(
+        input_path,
+        cleaning_mode,
+        already_resolved=False,
+        strategy_settings=None,
+    ):
         calls["prepare_transcription_audio"] = (input_path, cleaning_mode, already_resolved)
         raise RuntimeError("SpeechBrain enhancement is unavailable")
 
@@ -1267,7 +1415,12 @@ def test_process_input_continues_when_persisting_cleaning_mode_fails(tmp_path, m
     calls = {}
     fake_audio = FakeAudio(42000)
 
-    def fake_prepare_transcription_audio(input_path, cleaning_mode, already_resolved=False):
+    def fake_prepare_transcription_audio(
+        input_path,
+        cleaning_mode,
+        already_resolved=False,
+        strategy_settings=None,
+    ):
         calls["prepare_transcription_audio"] = (input_path, cleaning_mode, already_resolved)
         return (os.path.join(process_input_module.TMP_DIR, process_input_module.WORKING_AUDIO_FILENAME), fake_audio)
 
@@ -1437,7 +1590,7 @@ def test_generate_output_uses_explicit_output_path(monkeypatch):
     )
 
 
-def test_main_runs_pipeline_and_cleans_tmp_dir(tmp_path, monkeypatch):
+def test_main_runs_pipeline_and_cleans_only_its_run_workspace(tmp_path, monkeypatch):
     tmp_dir = tmp_path / "tmp"
     calls = []
 
@@ -1471,7 +1624,8 @@ def test_main_runs_pipeline_and_cleans_tmp_dir(tmp_path, monkeypatch):
     tmp_dir.mkdir()
     runpy.run_module("main", run_name="__main__")
 
-    assert not tmp_dir.exists()
+    assert tmp_dir.exists()
+    assert list(tmp_dir.iterdir()) == []
     assert calls == [
         "start",
         ("process_input", args),

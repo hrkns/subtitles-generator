@@ -177,9 +177,16 @@ def normalize_audio_file(input_audio, output_path, output_format=WORKING_AUDIO_F
     logging.info(f"Normalized audio saved to {output_path}")
     return output_path
 
-def prepare_working_audio(input_path):
-    os.makedirs(TMP_DIR, exist_ok=True)
-    working_audio_path = os.path.join(TMP_DIR, WORKING_AUDIO_FILENAME)
+def resolve_workspace_dir(workspace_dir=None):
+    """Return the run workspace, preserving ``TMP_DIR`` for direct callers."""
+
+    return os.fspath(workspace_dir) if workspace_dir is not None else TMP_DIR
+
+
+def prepare_working_audio(input_path, workspace_dir=None):
+    resolved_workspace = resolve_workspace_dir(workspace_dir)
+    os.makedirs(resolved_workspace, exist_ok=True)
+    working_audio_path = os.path.join(resolved_workspace, WORKING_AUDIO_FILENAME)
 
     if is_video_file(input_path):
         extract_audio(input_path, working_audio_path)
@@ -212,6 +219,24 @@ def resolve_cleaning_mode(cleaning_mode=None):
         resolved_mode = get_saved_cleaning_mode() or DEFAULT_CLEANING_MODE
 
     return validate_cleaning_mode(resolved_mode)
+
+
+def resolve_run_cleaning_mode(app_config, cleaning_mode=None):
+    """Resolve a run's mode from the same config snapshot as its strategy."""
+
+    if cleaning_mode is not None:
+        return validate_cleaning_mode(cleaning_mode)
+
+    saved_mode = app_config.get("preferred_cleaning_mode")
+    if saved_mode in SUPPORTED_CLEANING_MODES:
+        logging.info(f"Using saved default cleaning mode '{saved_mode}'.")
+        return saved_mode
+    if saved_mode:
+        logging.warning(
+            f"Ignoring unsupported saved cleaning mode '{saved_mode}'. "
+            f"Falling back to built-in default '{DEFAULT_CLEANING_MODE}'."
+        )
+    return DEFAULT_CLEANING_MODE
 
 def validate_cleaning_mode(cleaning_mode):
     if cleaning_mode not in SUPPORTED_CLEANING_MODES:
@@ -343,6 +368,7 @@ def apply_audio_cleaning(
     working_audio=None,
     already_resolved=False,
     strategy_settings=None,
+    workspace_dir=None,
 ):
     resolved_mode = validate_cleaning_mode(cleaning_mode) if already_resolved else resolve_cleaning_mode(cleaning_mode)
 
@@ -352,7 +378,10 @@ def apply_audio_cleaning(
             working_audio = validate_audio_file(working_audio_path)
         return working_audio_path, working_audio
 
-    cleaned_audio_path = os.path.join(TMP_DIR, PREPROCESSED_AUDIO_FILENAME_TEMPLATE.format(resolved_mode))
+    cleaned_audio_path = os.path.join(
+        resolve_workspace_dir(workspace_dir),
+        PREPROCESSED_AUDIO_FILENAME_TEMPLATE.format(resolved_mode),
+    )
 
     if resolved_mode == "basic":
         source_audio = working_audio
@@ -383,21 +412,34 @@ def prepare_transcription_audio(
     cleaning_mode=None,
     already_resolved=False,
     strategy_settings=None,
+    workspace_dir=None,
 ):
-    working_audio_path, working_audio = prepare_working_audio(input_path)
+    if workspace_dir is None:
+        working_audio_path, working_audio = prepare_working_audio(input_path)
+    else:
+        working_audio_path, working_audio = prepare_working_audio(
+            input_path,
+            workspace_dir=workspace_dir,
+        )
+
+    cleaning_kwargs = {
+        "already_resolved": already_resolved,
+    }
+    if workspace_dir is not None:
+        cleaning_kwargs["workspace_dir"] = workspace_dir
     if strategy_settings is None:
         return apply_audio_cleaning(
             working_audio_path,
             cleaning_mode,
             working_audio,
-            already_resolved=already_resolved,
+            **cleaning_kwargs,
         )
     return apply_audio_cleaning(
         working_audio_path,
         cleaning_mode,
         working_audio,
-        already_resolved=already_resolved,
         strategy_settings=strategy_settings,
+        **cleaning_kwargs,
     )
 
 def parse_segments(segments_str, total_duration_ms):
@@ -466,7 +508,13 @@ def parse_segments(segments_str, total_duration_ms):
 def filter_zero_length_segments(segments):
     return [(start, end) for start, end in segments if start < end]
 
-def process_audio_segments(input_audio, segments_to_process, audio_language, transcriber):
+def process_audio_segments(
+    input_audio,
+    segments_to_process,
+    audio_language,
+    transcriber,
+    workspace_dir=None,
+):
     """Transcribe application-created chunks into one canonical, absolute-time run."""
     canonical_segments = []
     detected_languages = []
@@ -487,7 +535,10 @@ def process_audio_segments(input_audio, segments_to_process, audio_language, tra
         # TODO: if a single segment is provided, don't create a temporary file, instead use the original input audio file directly, for optimization.
         logging.info("Creating tmp audio segment...")
         output_format = WORKING_AUDIO_FORMAT
-        temp_audio_file = os.path.join(TMP_DIR, f"temp_segment_{segment_number}.{output_format}")
+        temp_audio_file = os.path.join(
+            resolve_workspace_dir(workspace_dir),
+            f"temp_segment_{segment_number}.{output_format}",
+        )
 
         try:
             audio_segment.export(temp_audio_file, format=output_format)
@@ -700,11 +751,9 @@ def process_input(args):
     if checkpoints and segments:
         raise ValueError("Cannot specify both checkpoints and segments simultaneously.")
 
-    app_config_loaded = True
     try:
         app_config = load_app_config()
     except (AppConfigError, TranscriptionProfileError) as error:
-        app_config_loaded = False
         app_config = deepcopy(APP_CONFIG_DEFAULTS)
         if getattr(args, "transcription_profile", None) is None:
             fallback_description = (
@@ -738,39 +787,50 @@ def process_input(args):
     )
 
     explicit_cleaning_mode = getattr(args, "cleaning_mode", None)
-    if explicit_cleaning_mode is None and not app_config_loaded:
-        # Avoid immediately re-reading the same invalid config through the
-        # saved-cleaning-mode compatibility wrapper.
-        cleaning_mode = DEFAULT_CLEANING_MODE
-    else:
-        cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
+    cleaning_mode = resolve_run_cleaning_mode(
+        app_config,
+        explicit_cleaning_mode,
+    )
 
-    # Create the temporary directory if it doesn't exist
-    if not os.path.exists(TMP_DIR):
-        os.makedirs(TMP_DIR)
+    workspace_dir = getattr(args, "workspace_dir", None)
+    resolved_workspace = resolve_workspace_dir(workspace_dir)
+    os.makedirs(resolved_workspace, exist_ok=True)
 
-    # Prepare the normalized and optionally cleaned working audio used by
-    # transcription. If the config could not be read, pass an in-memory copy
-    # of the declared strategy defaults so no cleaning path re-opens the bad
-    # file.
+    # Resolve the exact strategy once and pass it through preprocessing. This
+    # both avoids re-reading a malformed config and ensures retained settings
+    # describe the values that were actually applied.
     cleaning_strategy_settings = None
-    if not app_config_loaded and cleaning_mode == "basic":
-        cleaning_strategy_settings = app_config["basic_strategy_settings"]
-    elif not app_config_loaded and cleaning_mode == "speechbrain":
-        cleaning_strategy_settings = app_config["speechbrain_strategy_settings"]
+    if cleaning_mode == "basic":
+        cleaning_strategy_settings = deepcopy(
+            app_config.get(
+                "basic_strategy_settings",
+                APP_CONFIG_DEFAULTS["basic_strategy_settings"],
+            )
+        )
+    elif cleaning_mode == "speechbrain":
+        cleaning_strategy_settings = deepcopy(
+            app_config.get(
+                "speechbrain_strategy_settings",
+                APP_CONFIG_DEFAULTS["speechbrain_strategy_settings"],
+            )
+        )
+
+    preparation_kwargs = {"already_resolved": True}
+    if workspace_dir is not None:
+        preparation_kwargs["workspace_dir"] = workspace_dir
 
     if cleaning_strategy_settings is None:
         transcription_audio_path, input_audio = prepare_transcription_audio(
             input_path,
             cleaning_mode,
-            already_resolved=True,
+            **preparation_kwargs,
         )
     else:
         transcription_audio_path, input_audio = prepare_transcription_audio(
             input_path,
             cleaning_mode,
-            already_resolved=True,
             strategy_settings=cleaning_strategy_settings,
+            **preparation_kwargs,
         )
     logging.info(f"Prepared transcription audio at {transcription_audio_path} using cleaning mode '{cleaning_mode}'.")
 
@@ -797,19 +857,27 @@ def process_input(args):
         key=lambda segment_range: (segment_range[0], segment_range[1]),
     )
 
+    segment_kwargs = {}
+    if workspace_dir is not None:
+        segment_kwargs["workspace_dir"] = workspace_dir
     segmented_run = process_audio_segments(
         input_audio,
         segments_to_process,
         audio_language,
         transcriber,
+        **segment_kwargs,
     )
     segmentation_mode = "checkpoints" if checkpoints else "segments" if segments else "full"
+    recorded_strategy_settings = deepcopy(cleaning_strategy_settings or {})
     return TranscriptionRun(
-        run_id="current-run",
-        source_media_id=input_path,
+        run_id=getattr(args, "run_id", "current-run"),
+        source_media_id=getattr(args, "source_media_id", input_path),
         model_spec=model_spec,
         language=segmented_run.language,
-        preprocessing_settings={"cleaning_mode": cleaning_mode},
+        preprocessing_settings={
+            "cleaning_mode": cleaning_mode,
+            "strategy_settings": recorded_strategy_settings,
+        },
         segmentation_settings={
             "mode": segmentation_mode,
             "requested_value": checkpoints or segments,
@@ -820,6 +888,8 @@ def process_input(args):
         },
         decoding_settings={
             "requested_language": "auto" if audio_language is None else audio_language,
+            "applied_provider_options": {"language": audio_language},
+            "selected_transcription_profile": effective_profile.to_dict(),
         },
         segments=segmented_run.segments,
     )

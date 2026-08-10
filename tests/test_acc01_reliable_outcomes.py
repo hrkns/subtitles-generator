@@ -77,7 +77,8 @@ def test_main_returns_non_zero_and_cleans_up_after_pipeline_failure(
         exit_code = main.run()
 
     assert exit_code == 1
-    assert not tmp_dir.exists()
+    assert tmp_dir.exists()
+    assert list(tmp_dir.iterdir()) == []
     expected_pipeline_calls = [("process_input", args)]
     if failure_stage == "output":
         expected_pipeline_calls.append(("generate_output", args, transcription_run))
@@ -107,7 +108,8 @@ def test_main_entry_point_exits_non_zero_after_transcription_failure(tmp_path, m
         runpy.run_module("main", run_name="__main__")
 
     assert error.value.code == 1
-    assert not tmp_dir.exists()
+    assert tmp_dir.exists()
+    assert list(tmp_dir.iterdir()) == []
     assert calls == ["start", "stop", "print_duration"]
 
 
@@ -143,7 +145,7 @@ def test_default_srt_generation_matches_acc01_golden_output(tmp_path):
     generate_output.process_directory(str(output_path), transcription_run)
     generated = output_path.read_text(encoding="utf-8")
 
-    assert generated == (
+    expected_logical_content = (
         "1\n"
         "00:00:00,125 --> 00:00:01,500\n"
         " Hello\n\n"
@@ -154,6 +156,10 @@ def test_default_srt_generation_matches_acc01_golden_output(tmp_path):
         "00:00:10,000 --> 00:00:11,750\n"
         " Again, café"
     )
+    assert generated == expected_logical_content
+    assert output_path.read_bytes() == expected_logical_content.replace(
+        "\n", os.linesep
+    ).encode("utf-8")
 
 
 def test_default_srt_generation_writes_empty_file_for_valid_silence(tmp_path):
