@@ -1,6 +1,6 @@
+from copy import deepcopy
 import datetime
 import importlib
-import json
 import logging
 import os
 import re
@@ -9,7 +9,25 @@ import magic
 import whisper_timestamped as whisper
 from pydub import AudioSegment, effects as audio_effects
 from config import AUDIO_CACHE_DIR, TMP_DIR
-from modules import convert_hhmmss_to_ms, format_ms_duration, load_cleaning_settings, save_cleaning_settings
+from modules import (
+    APP_CONFIG_DEFAULTS,
+    AUTO_TRANSCRIPTION_LANGUAGE,
+    AppConfigError,
+    DEFAULT_TRANSCRIPTION_LANGUAGE,
+    ModelSpec,
+    TranscriptionRun,
+    TranscriptionSegment,
+    TranscriptionProfileError,
+    WhisperTimestampedTranscriber,
+    convert_hhmmss_to_ms,
+    format_ms_duration,
+    load_app_config,
+    load_cleaning_settings,
+    resolve_transcription_profile,
+    resolve_whisper_language,
+    save_cleaning_settings,
+    validate_model_language_compatibility,
+)
 
 
 MOVIEPY_INSTALL_HINT = (
@@ -76,12 +94,24 @@ WORKING_AUDIO_FORMAT = "wav"
 WORKING_AUDIO_FILENAME = f"working_input_audio.{WORKING_AUDIO_FORMAT}"
 SUPPORTED_CLEANING_MODES = ("off", "basic", "speechbrain")
 DEFAULT_CLEANING_MODE = "off"
+DEFAULT_AUDIO_LANGUAGE = DEFAULT_TRANSCRIPTION_LANGUAGE
+AUTO_AUDIO_LANGUAGE = AUTO_TRANSCRIPTION_LANGUAGE
 PREPROCESSED_AUDIO_FILENAME_TEMPLATE = f"working_input_audio_{{}}.{WORKING_AUDIO_FORMAT}"
 SPEECHBRAIN_MODEL_SOURCE = "speechbrain/metricgan-plus-voicebank"
 SPEECHBRAIN_MODEL_CACHE_DIRNAME = "speechbrain_metricgan_plus_voicebank"
 SPEECHBRAIN_INSTALL_HINT = (
     "Install them with install_speechbrain_dependencies.cmd on Windows or install_speechbrain_dependencies.sh on Linux/macOS."
 )
+
+
+def resolve_audio_language(language):
+    """Resolve a user language selection to the value expected by Whisper.
+
+    A ``None`` argument means the language option was omitted and resolves to
+    English for backward compatibility. An explicit ``"auto"`` selection
+    returns ``None``, which tells Whisper to detect the language automatically.
+    """
+    return resolve_whisper_language(whisper, language)
 
 def validate_audio_file(file_path):
     if not os.path.exists(file_path):
@@ -201,9 +231,27 @@ def persist_default_cleaning_mode(cleaning_mode, already_resolved=False):
     logging.info(f"Saved default cleaning mode '{resolved_mode}'.")
     return resolved_mode
 
+def load_cleaning_strategy_settings(settings_key):
+    """Load one cleaning strategy or safely use its declared defaults."""
+
+    default_settings = APP_CONFIG_DEFAULTS[settings_key]
+    try:
+        persisted_settings = load_cleaning_settings()
+    except (AppConfigError, TranscriptionProfileError) as error:
+        logging.warning(
+            "Could not load application configuration while resolving cleaning "
+            f"settings; using built-in {settings_key} defaults for this run. "
+            f"The existing configuration file was not modified. Error: {error}"
+        )
+        return deepcopy(default_settings)
+
+    return deepcopy(persisted_settings.get(settings_key, default_settings))
+
 def apply_basic_audio_cleaning(input_audio, output_path, output_format=WORKING_AUDIO_FORMAT, strategy_settings=None):
     if strategy_settings is None:
-        strategy_settings = load_cleaning_settings().get("basic_strategy_settings", {})
+        strategy_settings = load_cleaning_strategy_settings(
+            "basic_strategy_settings"
+        )
 
     logging.info("Applying basic audio cleaning...")
     cleaned_audio = input_audio
@@ -244,7 +292,9 @@ def load_speechbrain_enhancer(strategy_settings=None):
         ) from e
 
     if strategy_settings is None:
-        strategy_settings = load_cleaning_settings().get("speechbrain_strategy_settings", {})
+        strategy_settings = load_cleaning_strategy_settings(
+            "speechbrain_strategy_settings"
+        )
 
     model_source = strategy_settings.get("model_source") or SPEECHBRAIN_MODEL_SOURCE
     savedir = os.path.join(AUDIO_CACHE_DIR, SPEECHBRAIN_MODEL_CACHE_DIRNAME)
@@ -269,9 +319,12 @@ def load_speechbrain_enhancer(strategy_settings=None):
             f"and the cache directory is writable. Original error: {e}"
         ) from e
 
-def apply_speechbrain_audio_cleaning(input_path, output_path):
+def apply_speechbrain_audio_cleaning(input_path, output_path, strategy_settings=None):
     logging.info("Applying SpeechBrain audio cleaning...")
-    enhancer = load_speechbrain_enhancer()
+    if strategy_settings is None:
+        enhancer = load_speechbrain_enhancer()
+    else:
+        enhancer = load_speechbrain_enhancer(strategy_settings=strategy_settings)
 
     try:
         enhancer.enhance_file(input_path, output_path)
@@ -284,7 +337,13 @@ def apply_speechbrain_audio_cleaning(input_path, output_path):
     logging.info(f"SpeechBrain cleaned audio saved to {output_path}")
     return output_path
 
-def apply_audio_cleaning(working_audio_path, cleaning_mode=None, working_audio=None, already_resolved=False):
+def apply_audio_cleaning(
+    working_audio_path,
+    cleaning_mode=None,
+    working_audio=None,
+    already_resolved=False,
+    strategy_settings=None,
+):
     resolved_mode = validate_cleaning_mode(cleaning_mode) if already_resolved else resolve_cleaning_mode(cleaning_mode)
 
     if resolved_mode == DEFAULT_CLEANING_MODE:
@@ -299,15 +358,47 @@ def apply_audio_cleaning(working_audio_path, cleaning_mode=None, working_audio=N
         source_audio = working_audio
         if source_audio is None:
             source_audio = validate_audio_file(working_audio_path)
-        apply_basic_audio_cleaning(source_audio, cleaned_audio_path)
+        if strategy_settings is None:
+            apply_basic_audio_cleaning(source_audio, cleaned_audio_path)
+        else:
+            apply_basic_audio_cleaning(
+                source_audio,
+                cleaned_audio_path,
+                strategy_settings=strategy_settings,
+            )
     elif resolved_mode == "speechbrain":
-        apply_speechbrain_audio_cleaning(working_audio_path, cleaned_audio_path)
+        if strategy_settings is None:
+            apply_speechbrain_audio_cleaning(working_audio_path, cleaned_audio_path)
+        else:
+            apply_speechbrain_audio_cleaning(
+                working_audio_path,
+                cleaned_audio_path,
+                strategy_settings=strategy_settings,
+            )
 
     return cleaned_audio_path, validate_audio_file(cleaned_audio_path)
 
-def prepare_transcription_audio(input_path, cleaning_mode=None, already_resolved=False):
+def prepare_transcription_audio(
+    input_path,
+    cleaning_mode=None,
+    already_resolved=False,
+    strategy_settings=None,
+):
     working_audio_path, working_audio = prepare_working_audio(input_path)
-    return apply_audio_cleaning(working_audio_path, cleaning_mode, working_audio, already_resolved=already_resolved)
+    if strategy_settings is None:
+        return apply_audio_cleaning(
+            working_audio_path,
+            cleaning_mode,
+            working_audio,
+            already_resolved=already_resolved,
+        )
+    return apply_audio_cleaning(
+        working_audio_path,
+        cleaning_mode,
+        working_audio,
+        already_resolved=already_resolved,
+        strategy_settings=strategy_settings,
+    )
 
 def parse_segments(segments_str, total_duration_ms):
     segments = []
@@ -375,26 +466,15 @@ def parse_segments(segments_str, total_duration_ms):
 def filter_zero_length_segments(segments):
     return [(start, end) for start, end in segments if start < end]
 
-def write_transcription_json(result, output_json_file):
-    try:
-        with open(output_json_file, 'w', encoding='utf-8') as file:
-            json.dump(result, file, ensure_ascii=False, indent=2)
-    except Exception:
-        if os.path.exists(output_json_file):
-            try:
-                os.remove(output_json_file)
-            except Exception:
-                logging.warning(f"Could not remove partial transcription JSON file {output_json_file}.", exc_info=True)
-        raise
+def process_audio_segments(input_audio, segments_to_process, audio_language, transcriber):
+    """Transcribe application-created chunks into one canonical, absolute-time run."""
+    canonical_segments = []
+    detected_languages = []
 
-def process_audio_segments(input_audio, segments_to_process, audio_language, speech_to_text_model, output_json_template):
-    # This function assumes the existence of a 'whisper' module and 'model' variable.
-    # These are not standard Python or known third-party libraries as of the last update in 2022.
-    # Ensure your environment contains these, or replace them with the actual modules and methods you're using for audio processing.
-
-    segment_number = 1
-
-    for segment_to_process in segments_to_process:
+    for segment_number, segment_to_process in enumerate(
+        sorted(segments_to_process, key=lambda segment: (segment[0], segment[1])),
+        start=1,
+    ):
         # Convert the checkpoint to milliseconds
         segment_start = segment_to_process[0]
         segment_end = segment_to_process[1]
@@ -413,20 +493,25 @@ def process_audio_segments(input_audio, segments_to_process, audio_language, spe
             audio_segment.export(temp_audio_file, format=output_format)
             logging.info("Created temporary audio segment.")
 
-            # Transcribe the audio segment
+            # Transcribe and normalize the audio segment through the provider boundary.
             logging.info("Transforming speech segment to text...")
-            segment_audio = whisper.load_audio(temp_audio_file)
-            logging.info("Loaded audio segment. Transcribing...")
             try:
-                result = whisper.transcribe(speech_to_text_model, segment_audio, language=audio_language)
+                chunk_run = transcriber.transcribe(temp_audio_file, language=audio_language)
             except Exception as e:
                 raise RuntimeError(f"An error occurred while transcribing the audio segment #{segment_number}: {str(e)}") from e
-            logging.info("Transformed speech segment to text. Writing to tmp JSON file...")
-
-            # Save the result to a JSON file
-            output_json_file = output_json_template.format(format_ms_duration(segment_start) + "_" + format_ms_duration(segment_end))
-            write_transcription_json(result, output_json_file)
-            logging.info(f'Content has been written to the file {output_json_file}')
+            if not isinstance(chunk_run, TranscriptionRun):
+                raise RuntimeError(
+                    f"Transcriber returned an invalid result for audio segment #{segment_number}; "
+                    "expected TranscriptionRun."
+                )
+            offset_run = chunk_run.with_offset(
+                segment_start,
+                start_index=len(canonical_segments),
+            )
+            canonical_segments.extend(offset_run.segments)
+            if chunk_run.language:
+                detected_languages.append(chunk_run.language)
+            logging.info("Transformed speech segment to canonical timed text.")
         finally:
             if os.path.exists(temp_audio_file):
                 try:
@@ -436,8 +521,33 @@ def process_audio_segments(input_audio, segments_to_process, audio_language, spe
 
         logging.info(f"Completed processing for segment {segment_number}")
 
-        # Prepare for the next segment
-        segment_number += 1  # Adjusted from 1000 to 1 for logical sequencing
+    # Overlapping user-selected chunks can interleave. Keep a stable absolute-time
+    # order and assign application-owned IDs after every provider result is combined.
+    ordered_segments = sorted(canonical_segments, key=lambda segment: segment.start_ms)
+    reindexed_segments = tuple(
+        TranscriptionSegment(
+            id=str(index),
+            text=segment.text,
+            start_ms=segment.start_ms,
+            end_ms=segment.end_ms,
+            words=segment.words,
+            confidence=segment.confidence,
+        )
+        for index, segment in enumerate(ordered_segments)
+    )
+    unique_languages = tuple(dict.fromkeys(detected_languages))
+    resolved_language = (
+        audio_language
+        if audio_language is not None
+        else unique_languages[0] if len(unique_languages) == 1 else None
+    )
+    return TranscriptionRun(
+        run_id="segmented-audio",
+        source_media_id="working-audio",
+        model_spec=transcriber.model_spec,
+        language=resolved_language,
+        segments=reindexed_segments,
+    )
 
 def generate_time_checkpoints(pattern, total_milliseconds):
     """
@@ -549,14 +659,39 @@ def generate_segments_from_checkpoints(checkpoints, total_duration_ms):
 
     return filter_zero_length_segments(segments_to_process)
 
+
+def resolve_run_transcription_profile(app_config, args):
+    """Resolve one complete run profile without unintended saved inheritance."""
+
+    explicit_profile = getattr(args, "transcription_profile", None)
+    explicit_model = getattr(args, "model", None)
+    explicit_device = getattr(args, "device", None)
+    explicit_language = getattr(args, "language", None)
+
+    if explicit_profile is not None:
+        if any(
+            value is not None
+            for value in (explicit_model, explicit_device, explicit_language)
+        ):
+            raise ValueError(
+                "An explicit transcription profile cannot be combined with "
+                "model, device, or language overrides."
+            )
+        return resolve_transcription_profile(saved_profile=explicit_profile)
+
+    return resolve_transcription_profile(
+        saved_profile=app_config.get("preferred_transcription_profile"),
+        model=explicit_model,
+        device=explicit_device,
+        language=explicit_language,
+    )
+
+
 def process_input(args):
     # extract command line args and set defaults
     checkpoints = args.checkpoints
-    explicit_cleaning_mode = getattr(args, "cleaning_mode", None)
-    cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
     segments = args.segments
     input_path = args.input
-    audio_language = args.language or 'en'
 
     if not input_path:
         raise ValueError("Input file path is required.")
@@ -565,12 +700,78 @@ def process_input(args):
     if checkpoints and segments:
         raise ValueError("Cannot specify both checkpoints and segments simultaneously.")
 
+    app_config_loaded = True
+    try:
+        app_config = load_app_config()
+    except (AppConfigError, TranscriptionProfileError) as error:
+        app_config_loaded = False
+        app_config = deepcopy(APP_CONFIG_DEFAULTS)
+        if getattr(args, "transcription_profile", None) is None:
+            fallback_description = (
+                "the compatibility profile and built-in configuration defaults"
+            )
+        else:
+            fallback_description = (
+                "the explicit run profile and built-in defaults for other "
+                "configuration-backed settings"
+            )
+        logging.warning(
+            "Could not load application configuration; using "
+            f"{fallback_description} for this run. The existing "
+            f"configuration file was not modified. Error: {error}"
+        )
+    effective_profile = resolve_run_transcription_profile(app_config, args)
+    audio_language = resolve_audio_language(effective_profile.language)
+    if audio_language is None:
+        logging.info("Using automatic audio language detection.")
+    else:
+        logging.info(f"Using transcription language '{audio_language}'.")
+
+    model_spec = ModelSpec(
+        name=effective_profile.model,
+        device=effective_profile.device,
+    )
+    validate_model_language_compatibility(model_spec, audio_language)
+    transcriber = WhisperTimestampedTranscriber(whisper, model_spec)
+    logging.info(
+        f"Using built-in Whisper model '{model_spec.name}' on device '{model_spec.device}'."
+    )
+
+    explicit_cleaning_mode = getattr(args, "cleaning_mode", None)
+    if explicit_cleaning_mode is None and not app_config_loaded:
+        # Avoid immediately re-reading the same invalid config through the
+        # saved-cleaning-mode compatibility wrapper.
+        cleaning_mode = DEFAULT_CLEANING_MODE
+    else:
+        cleaning_mode = resolve_cleaning_mode(explicit_cleaning_mode)
+
     # Create the temporary directory if it doesn't exist
     if not os.path.exists(TMP_DIR):
         os.makedirs(TMP_DIR)
 
-    # Prepare the normalized and optionally cleaned working audio used by transcription.
-    transcription_audio_path, input_audio = prepare_transcription_audio(input_path, cleaning_mode, already_resolved=True)
+    # Prepare the normalized and optionally cleaned working audio used by
+    # transcription. If the config could not be read, pass an in-memory copy
+    # of the declared strategy defaults so no cleaning path re-opens the bad
+    # file.
+    cleaning_strategy_settings = None
+    if not app_config_loaded and cleaning_mode == "basic":
+        cleaning_strategy_settings = app_config["basic_strategy_settings"]
+    elif not app_config_loaded and cleaning_mode == "speechbrain":
+        cleaning_strategy_settings = app_config["speechbrain_strategy_settings"]
+
+    if cleaning_strategy_settings is None:
+        transcription_audio_path, input_audio = prepare_transcription_audio(
+            input_path,
+            cleaning_mode,
+            already_resolved=True,
+        )
+    else:
+        transcription_audio_path, input_audio = prepare_transcription_audio(
+            input_path,
+            cleaning_mode,
+            already_resolved=True,
+            strategy_settings=cleaning_strategy_settings,
+        )
     logging.info(f"Prepared transcription audio at {transcription_audio_path} using cleaning mode '{cleaning_mode}'.")
 
     if getattr(args, "save_cleaning_mode", False) and explicit_cleaning_mode is not None:
@@ -591,15 +792,34 @@ def process_input(args):
     else:
         # If no segments/checkpoints, process entire audio
         segments_to_process = [(0, total_duration_ms)]
+    segments_to_process = sorted(
+        segments_to_process,
+        key=lambda segment_range: (segment_range[0], segment_range[1]),
+    )
 
-    # Load the speech recognition model
-    logging.info("Loading speech recognition model...")
-    # TODO: be able to specify the model to use in the command line
-    speech_to_text_model = whisper.load_model("tiny")
-    logging.info("Speech recognition model loaded.")
-
-    # Process the audio segments
-    # The speech to text result for each segment will be saved to a JSON file.
-    # The content of the generated JSON files is used then in the generate_output.py script as input to generate the final subtitles output.
-    output_json_template = os.path.join(TMP_DIR, "speech_recognition_result_segment_{}.json")
-    process_audio_segments(input_audio, segments_to_process, audio_language, speech_to_text_model, output_json_template)
+    segmented_run = process_audio_segments(
+        input_audio,
+        segments_to_process,
+        audio_language,
+        transcriber,
+    )
+    segmentation_mode = "checkpoints" if checkpoints else "segments" if segments else "full"
+    return TranscriptionRun(
+        run_id="current-run",
+        source_media_id=input_path,
+        model_spec=model_spec,
+        language=segmented_run.language,
+        preprocessing_settings={"cleaning_mode": cleaning_mode},
+        segmentation_settings={
+            "mode": segmentation_mode,
+            "requested_value": checkpoints or segments,
+            "ranges_ms": [
+                {"start_ms": start_ms, "end_ms": end_ms}
+                for start_ms, end_ms in segments_to_process
+            ],
+        },
+        decoding_settings={
+            "requested_language": "auto" if audio_language is None else audio_language,
+        },
+        segments=segmented_run.segments,
+    )

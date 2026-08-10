@@ -1,39 +1,73 @@
-import json
-import os
-
 import generate_output
+from transcription import (
+    ModelSpec,
+    TranscriptionRun,
+    TranscriptionSegment,
+    TranscriptionWord,
+)
 
 
-def _write_segments_file(tmp_dir, filename, segments):
-    file_path = tmp_dir / filename
-    file_path.write_text(json.dumps({"segments": segments}), encoding="utf-8")
-    return file_path
-
-
-def test_create_srt_content_applies_offsets_and_merges_consecutive_segments(tmp_path, monkeypatch):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
-
-    _write_segments_file(
-        tmp_path,
-        "speech_recognition_result_segment_000000_000003.json",
-        [
-            {"start": 0.0, "end": 1.0, "text": "Hello"},
-            {"start": 1.0, "end": 2.0, "text": "Hello"},
-            {"start": 2.0, "end": 3.5, "text": "World"},
-        ],
-    )
-    _write_segments_file(
-        tmp_path,
-        "speech_recognition_result_segment_000010_000011.json",
-        [{"start": 0.0, "end": 1.0, "text": "Again"}],
+def _run(*segments):
+    return TranscriptionRun(
+        run_id="test-run",
+        source_media_id="test-media",
+        model_spec=ModelSpec(),
+        language="en",
+        segments=tuple(segments),
     )
 
-    srt_content = generate_output.create_srt_content(
-        [
-            "speech_recognition_result_segment_000000_000003.json",
-            "speech_recognition_result_segment_000010_000011.json",
-        ]
+
+def _segment(index, start_ms, end_ms, text, *, words=()):
+    return TranscriptionSegment(
+        id=f"segment-{index}",
+        start_ms=start_ms,
+        end_ms=end_ms,
+        text=text,
+        words=tuple(words),
     )
+
+
+def test_create_srt_content_uses_absolute_times_and_merges_consecutive_segments():
+    transcription_run = _run(
+        _segment(
+            0,
+            0,
+            1000,
+            "Hello",
+            words=(
+                TranscriptionWord(text="Hello", start_ms=0, end_ms=1000),
+            ),
+        ),
+        _segment(
+            1,
+            1000,
+            2000,
+            "Hello",
+            words=(
+                TranscriptionWord(text="Hello", start_ms=1000, end_ms=2000),
+            ),
+        ),
+        _segment(
+            2,
+            2000,
+            3500,
+            "World",
+            words=(
+                TranscriptionWord(text="World", start_ms=2000, end_ms=3500),
+            ),
+        ),
+        _segment(
+            3,
+            10000,
+            11000,
+            "Again",
+            words=(
+                TranscriptionWord(text="Again", start_ms=10000, end_ms=11000),
+            ),
+        ),
+    )
+
+    srt_content = generate_output.create_srt_content(transcription_run)
 
     subtitles = generate_output.parse_srt(srt_content)
 
@@ -74,17 +108,11 @@ def test_merge_srt_content_replaces_overlaps_and_reindexes():
     assert subtitles[0].time_to_str(subtitles[0].end) == "00:00:04,500"
 
 
-def test_process_directory_writes_srt_output(tmp_path, monkeypatch):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
-    _write_segments_file(
-        tmp_path,
-        "speech_recognition_result_segment_000000_000002.json",
-        [{"start": 0.0, "end": 2.0, "text": "Line one"}],
-    )
-
+def test_process_directory_writes_srt_output(tmp_path):
     output_path = tmp_path / "output.srt"
+    transcription_run = _run(_segment(0, 0, 2000, "Line one"))
 
-    generate_output.process_directory(str(output_path))
+    generate_output.process_directory(str(output_path), transcription_run)
 
     assert output_path.read_text(encoding="utf-8") == (
         "1\n"
@@ -93,14 +121,7 @@ def test_process_directory_writes_srt_output(tmp_path, monkeypatch):
     )
 
 
-def test_process_directory_merges_into_existing_output(tmp_path, monkeypatch):
-    monkeypatch.setattr(generate_output, "TMP_DIR", f"{tmp_path}{os.sep}")
-    _write_segments_file(
-        tmp_path,
-        "speech_recognition_result_segment_000001_000002.json",
-        [{"start": 0.0, "end": 1.0, "text": "Replacement"}],
-    )
-
+def test_process_directory_merges_into_existing_output(tmp_path):
     output_path = tmp_path / "output.srt"
     output_path.write_text(
         "1\n"
@@ -111,8 +132,11 @@ def test_process_directory_merges_into_existing_output(tmp_path, monkeypatch):
         "Old\n",
         encoding="utf-8",
     )
+    transcription_run = _run(_segment(0, 1000, 2000, "Replacement"))
 
-    generate_output.process_directory(str(output_path), merge_subtitles=True)
+    generate_output.process_directory(
+        str(output_path), transcription_run, merge_subtitles=True
+    )
 
     subtitles = generate_output.parse_srt(output_path.read_text(encoding="utf-8"))
 
